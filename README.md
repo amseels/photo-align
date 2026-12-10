@@ -1,89 +1,136 @@
-# PhotoAlign — menyelaraskan & crop foto eksperimen
+# PhotoAlign: align and crop experiment photos
 
-Untuk serial foto yang diambil dari posisi kamera "sama", tapi kameranya sedikit
-bergeser (misalnya waktu ganti baterai). Program ini:
+PhotoAlign is for a series of photos that should come from one fixed camera position,
+where the camera moved slightly partway through (for example, when the battery was
+changed). The program:
 
-1. Membaca satu folder / beberapa foto, urut berdasarkan waktu EXIF.
-2. Mengelompokkan foto per **posisi kamera** (Posisi A, B, C…) secara otomatis.
-3. Menghitung area yang terlihat di semua foto, dan menjadikannya **kotak penting**.
-4. Menampilkan kotak itu di tiap posisi; kotaknya bisa diubah.
-5. Meng-crop semua foto dengan ukuran sama, kotak penting tepat di tengah, sambil
-   memotong sesedikit mungkin.
+1. Reads a folder or a selection of photos and sorts them by EXIF capture time.
+2. Groups the photos by **camera position** (Position A, B, C, …) automatically.
+3. Detects the **experiment screen** (the important area) automatically.
+4. Crops every photo to the same size, with the experiment screen centred and aligned
+   across all positions. It crops as little as possible.
 
-## Menjalankan
+Nothing needs to be marked or dragged by hand. The original photos are never modified.
 
-- **Ubuntu:** `dist/PhotoAlign`. Dari terminal: `./PhotoAlign`. Dari file manager:
-  klik kanan → *Run as a Program* (double-click biasa di Nautilus tidak menjalankan
-  program). Perlu beberapa detik sampai jendelanya muncul.
-- **Windows:** `PhotoAlign.exe`. Lihat bagian *Build* di bawah.
+The interface is in Indonesian. UI labels below are quoted as they appear on screen,
+with an English translation.
 
-## Cara pakai
+## Running
 
-1. **📂 Buka folder…** (atau **🖼 Pilih foto…**). Analisis langsung berjalan.
-2. Panel kiri menampilkan foto per posisi kamera:
-   - **Jeda**: waktu sejak foto sebelumnya. Tanda ⏱ = jeda panjang (mungkin ganti
-     baterai). Foto setelah jeda panjang selalu diperiksa teliti.
-   - **Perubahan**: seberapa jauh foto ini bergeser dari foto sebelumnya.
-   - Baris posisi juga menunjukkan geser, **skala** (zoom) dan **rotasi** terhadap
-     Posisi A (referensi).
-   - Kalau ada yang salah kelompok: klik kanan foto → *Pindahkan ke*.
-3. Di tengah ada dua garis. **Kotak kuning** = layar eksperimen, terdeteksi otomatis
-   (area terang bertekstur speckle). **Garis hijau putus-putus** = hasil crop.
-   Keduanya diatur program; kamu tidak perlu menggeser apa pun.
-   - Centang **Overlay vs referensi** untuk mengecek: merah = foto referensi,
-     biru-hijau = foto yang dipilih. Kalau layar eksperimen tampil abu-abu tanpa
-     pinggiran berwarna, posisinya sudah selaras.
-4. Panel kanan:
-   - **Crop saja**: piksel asli, tidak ada yang diubah. Kalau zoom/rotasi kamera
-     ikut berubah, program menampilkan seberapa jauh tepi crop meleset.
-   - **Koreksi skala & rotasi**: posisi yang zoom/rotasinya berbeda diresampling
-     (Lanczos) supaya seluruh area pas. Hasilnya TIFF.
-   - Crop dibuat **sebesar mungkin** dengan layar eksperimen di tengah. Kalau foto
-     tidak cukup lebar untuk benar-benar di tengah, crop tetap dibuat dan program
-     menuliskan selisihnya.
-   - **Format**. Setelah analisis, program menyimpan satu foto asli dalam tiap format
-     (di latar belakang) lalu menampilkan perkiraan *ukuran file*, *waktu proses*,
-     dan *ketepatan alignment* untuk seluruh foto:
-     - *TIFF tanpa kompresi*: cepat, paling kompatibel, file besar.
-     - *TIFF Deflate*: lossless dan ±25% lebih kecil, tapi menyimpannya lebih lambat.
-     - *JPEG lossless*: data JPEG asli dipotong tanpa encode ulang, jadi ukurannya
-       sama seperti aslinya. Posisi crop dibulatkan ke blok JPEG (16×8 px untuk
-       kamera ini), sehingga alignment bisa meleset sampai ±8 px.
-     - *JPEG kualitas tinggi*: hasil crop/koreksi disimpan sebagai JPEG baru
-       (quality 98, subsampling warna sama dengan aslinya). **Tidak lossless**:
-       rata-rata piksel berbeda ±0.6–1 tingkat (dari 255) dibanding aslinya, nyaris
-       tak terlihat. File sedikit lebih kecil dari aslinya, alignment tepat 1 px,
-       EXIF lengkap ikut tersimpan, dan bisa dipakai bersama *Koreksi skala & rotasi*.
-5. **✂ Crop semua foto**. Di bawah tombol muncul progress bar (jumlah foto yang
-   sudah tersimpan + perkiraan sisa waktu) dan tombol **Batal**. Hasil disimpan
-   dengan nama sama di folder hasil (default: `aligned/` di dalam folder foto),
-   ditambah `crop_log.csv` yang mencatat posisi crop dan transformasi tiap foto.
-   Foto asli tidak pernah diubah.
+- **Ubuntu:** run `dist/PhotoAlign`.
+  - From a terminal: `./PhotoAlign`.
+  - From the file manager: right-click → *Run as a Program*. A plain double-click
+    in Nautilus does not start programs.
+  - The window takes a few seconds to appear.
+- **Windows:** run `PhotoAlign.exe`. No installation is needed; copy it anywhere and
+  double-click it.
+  - On first launch, Windows may show *"Windows protected your PC"*, because the
+    program is not code-signed. Click **More info → Run anyway**.
+  - Startup takes a few seconds, because the program unpacks itself.
 
-## Cara kerja deteksi (supaya cepat untuk ratusan foto)
+## How to use
 
-- Semua foto dibuka di resolusi 1/8 (cepat), lalu tiap foto dibandingkan dengan
-  foto sebelumnya memakai phase correlation.
-- Pasangan yang mencurigakan (jeda waktu panjang, ada geseran, atau korelasinya
-  lemah) diperiksa ulang dengan feature matching (SIFT) di resolusi 1/4. Cara ini
-  juga menangkap perubahan zoom dan rotasi.
-- Hanya satu foto per kelompok yang diukur terhadap foto pertama. Kelompok dengan
-  posisi sama digabung jadi satu posisi.
-- Setelah itu, geseran tiap posisi diperhalus memakai isi layar eksperimen saja.
-- Pengaturan *Toleransi geser* dan *Jeda dicek* ada di toolbar.
-  Klik *Analisis ulang* setelah mengubahnya.
+1. Click **📂 Buka folder…** (open folder) or **🖼 Pilih foto…** (choose photos).
+   Analysis starts immediately.
+2. The left panel lists the photos grouped by camera position:
+   - **Jeda** (gap): time since the previous photo. ⏱ marks a long gap, such as a
+     battery change. Photos after a long gap are always checked carefully.
+   - **Perubahan** (change): how far this photo moved from the previous one.
+   - Each position row shows its shift, **scale** (zoom) and **rotation** relative
+     to Position A, the reference.
+   - If a photo is in the wrong group: right-click it → *Pindahkan ke* (move to).
+3. The centre view shows two outlines, both set by the program:
+   - **Yellow box**: the experiment screen. It is detected automatically as the
+     bright, speckle-textured area.
+   - **Dashed green line**: the crop.
 
-## Build
+   To check the alignment, tick **Overlay vs referensi** (overlay vs reference).
+   Red is the reference photo and cyan is the selected photo. If the experiment
+   screen looks grey with no coloured fringes, the positions are aligned.
+4. The right panel holds the settings:
+   - **Crop saja** (crop only): original pixels, nothing is resampled. If the
+     camera's zoom or rotation also changed, the program reports how far the crop
+     edges are off.
+   - **Koreksi skala & rotasi** (scale & rotation correction): positions with a
+     different zoom or rotation are resampled (Lanczos) so the whole area lines up.
+   - The crop is **as large as possible** with the experiment screen centred. If a
+     photo is not wide enough to centre it exactly, the crop is still made and the
+     program reports the offset.
+   - **Format output**: see the next section.
+5. Click **✂ Crop semua foto** (crop all photos).
+   - A progress bar appears below the button. It shows the photos saved so far, the
+     remaining time, and a **Batal** (cancel) button.
+   - Output files keep the original names and go to the output folder. The default is
+     `aligned/` inside the photo folder.
+   - A `crop_log.csv` file records the crop origin and transform of every photo.
 
-Executable harus di-build di OS tujuannya (tidak bisa cross-compile).
+## Output formats
 
-- **Ubuntu:** `./build_linux.sh` → `dist/PhotoAlign`
-- **Windows:** install Python 3.10+ dari python.org (centang *Add python.exe to
-  PATH*), lalu double-click `build_windows.bat` → `dist\PhotoAlign.exe`
-- **Otomatis lewat GitHub:** push folder ini ke repo GitHub. Workflow
-  `.github/workflows/build.yml` mem-build versi Windows & Linux, dan hasilnya bisa
-  diunduh dari tab *Actions* → run terakhir → *Artifacts*.
+After analysis, the program saves one real photo in each format in the background.
+It then shows the expected **file size**, **processing time** and **alignment
+accuracy** for the whole set.
 
-Cek cepat tanpa UI: `PhotoAlign --selftest <folder foto> <folder output>`.
+The first three formats are lossless. Figures are for 12 sample photos of 24 MP from a
+4-core laptop, crop only:
 
-Menjalankan dari source: `pip install -r requirements.txt`, lalu `python main.py`.
+| Format | Total size | Time | Alignment | Pixels vs. original |
+|---|---|---|---|---|
+| TIFF (uncompressed) | ~820 MB | ~3 s | exact (≤1 px) | identical |
+| TIFF Deflate | ~550 MB | ~45 s | exact (≤1 px) | identical |
+| JPEG lossless | ~230 MB | ~7 s | off by up to ±8 px horizontally, ±4 px vertically | identical |
+| JPEG high quality | ~185 MB | ~6 s | exact (≤1 px) | mean difference 0.6–1 out of 255 |
+
+- **TIFF (uncompressed)**
+  - Fastest to save and to open, and readable by every program.
+  - Largest files: about 3.5× the original JPEG.
+- **TIFF Deflate**
+  - The same pixels as uncompressed TIFF, zip-compressed. Files are about 30% smaller.
+  - Saving is much slower, because the compression runs on one CPU core.
+- **JPEG lossless**
+  - Cuts the original JPEG data without re-encoding.
+  - A JPEG can only be cut along its compression blocks (16×8 px for this camera).
+    The crop position is therefore rounded, which is the cause of the alignment error.
+  - Not available with scale & rotation correction.
+- **JPEG high quality**
+  - Re-encodes a new JPEG at quality 98, with the same chroma subsampling as the
+    original. It is **not lossless**, but the difference is practically invisible.
+  - Alignment is exact, the files are slightly smaller than the originals, and the
+    full EXIF is kept.
+  - Works with scale & rotation correction.
+
+With **Koreksi skala & rotasi**, photos from the reference position are still
+identical to the originals. Photos from corrected positions are interpolated.
+
+## How detection works (fast for hundreds of photos)
+
+- Every photo is decoded at 1/8 resolution. Each one is then compared with the
+  previous photo using phase correlation.
+- Suspicious pairs are re-checked with SIFT feature matching at 1/4 resolution. A pair
+  is suspicious if it has a long time gap, a measurable shift, or a weak correlation.
+  This step also catches zoom and rotation changes.
+- Only one photo per group is measured against the first photo. Groups with the same
+  position are merged into one position.
+- The shift of each position is then refined using only the content of the experiment
+  screen.
+- The thresholds are in the toolbar: **Toleransi geser** (shift tolerance) and
+  **Jeda dicek** (gap that triggers a check). Click **Analisis ulang** (re-analyse)
+  after changing them.
+
+## Building
+
+An executable must be built on the operating system it targets; it cannot be
+cross-compiled. Dependency versions are pinned in `requirements.txt`.
+
+- **Ubuntu:** run `./build_linux.sh`. The output is `dist/PhotoAlign`. The script
+  also bundles `libxcb-cursor`, which Qt needs and stock Ubuntu often lacks.
+- **Windows:**
+  1. Install Python 3.12 from python.org and tick *Add python.exe to PATH*.
+  2. Double-click `build_windows.bat`. The output is `dist\PhotoAlign.exe`.
+- **On GitHub (no Windows machine needed):** push this folder to a GitHub repository.
+  1. The workflow `.github/workflows/build.yml` builds both versions on every push.
+  2. Download them from *Actions* → latest run → *Artifacts* (`PhotoAlign-Windows`,
+     `PhotoAlign-Linux`).
+
+Quick check without the UI (Linux): `PhotoAlign --selftest <photo folder> <output folder>`.
+
+To run from source: `pip install -r requirements.txt`, then `python main.py`.
