@@ -1,0 +1,5 @@
+PySide6==6.12.1
+opencv-python-headless==5.1.0.95
+numpy==2.5.5
+Pillow==13.0.0
+jpeglib==1.0.2

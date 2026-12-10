@@ -1,0 +1,23 @@
+# Builds PhotoAlign for Windows and Linux on every push / manual run.
+# Download the results from the run's "Artifacts" section on GitHub.
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pyinstaller==6.22.3
+      - run: pyinstaller --noconfirm --clean PhotoAlign.spec
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoAlign-${{ runner.os }}
+          path: dist/*
