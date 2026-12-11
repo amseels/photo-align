@@ -15,8 +15,7 @@ changed). The program:
 
 Nothing needs to be marked or dragged by hand. The original photos are never modified.
 
-The interface is in Indonesian. UI labels below are quoted as they appear on screen,
-with an English translation.
+For a step-by-step explanation of the method, see [METHOD.md](METHOD.md).
 
 ## Running
 
@@ -33,39 +32,38 @@ with an English translation.
 
 ## How to use
 
-1. Click **📂 Buka folder…** (open folder) or **🖼 Pilih foto…** (choose photos).
+1. Click **📂 Open folder…** or **🖼 Choose photos…**.
    Analysis starts immediately.
 2. The left panel lists the photos grouped by camera position:
-   - **Jeda** (gap): time since the previous photo. ⏱ marks a long gap, such as a
+   - **Gap**: time since the previous photo. ⏱ marks a long gap, such as a
      battery change. Photos after a long gap are always checked carefully.
-   - **Perubahan** (change): how far this photo moved from the previous one.
+   - **Change**: how far this photo's background moved from the previous one.
    - Each position row shows its shift, **scale** (zoom) and **rotation** relative
      to Position A, the reference.
-   - If a photo is in the wrong group: right-click it → *Pindahkan ke* (move to).
+   - If a photo is in the wrong group: right-click it → *Move … to*.
 3. The centre view shows two outlines, both set by the program:
    - **Yellow box**: the area the panel covers in any photo. The panel is detected
      automatically in every photo as the bright, speckle-textured area.
    - **Dashed green line**: the crop.
 
-   To check the alignment, tick **Overlay vs referensi** (overlay vs reference).
+   To check the alignment, tick **Overlay vs reference**.
    Red is the reference photo and cyan is the selected photo. If the background
    (frame, foundation, signs) looks grey with no coloured fringes, the positions are
    aligned. Coloured fringes on the panel are expected, because the panel itself moves.
 4. The right panel holds the settings:
-   - **Crop saja** (crop only): original pixels, nothing is resampled. If the
+   - **Crop only**: original pixels, nothing is resampled. If the
      camera's zoom or rotation also changed, the program reports how far the crop
      edges are off.
-   - **Koreksi skala, rotasi & perspektif** (scale, rotation & perspective
-     correction): positions whose zoom, rotation or viewing direction changed are
+   - **Correct scale, rotation & perspective**: positions whose zoom, rotation or viewing direction changed are
      resampled (Lanczos) so the background lines up across the whole photo. Use this
      when the photos are used to measure the wall's movement.
    - The crop is **as large as possible** with the yellow box centred. If a
      photo is not wide enough to centre it exactly, the crop is still made and the
      program reports the offset.
-   - **Format output**: see the next section.
-5. Click **✂ Crop semua foto** (crop all photos).
+   - **Output format**: see the next section.
+5. Click **✂ Crop all photos**.
    - A progress bar appears below the button. It shows the photos saved so far, the
-     remaining time, and a **Batal** (cancel) button.
+     remaining time, and a **Cancel** button.
    - Output files keep the original names and go to the output folder. The default is
      `aligned/` inside the photo folder.
    - A `crop_log.csv` file records the crop origin and transform of every photo.
@@ -83,8 +81,8 @@ The first three formats are lossless. Figures are for 12 sample photos of 24 MP 
 |---|---|---|---|---|
 | TIFF (uncompressed) | ~820 MB | ~3 s | exact (≤1 px) | identical |
 | TIFF Deflate | ~550 MB | ~45 s | exact (≤1 px) | identical |
-| JPEG lossless | ~230 MB | ~7 s | off by up to ±8 px horizontally, ±4 px vertically | identical |
-| JPEG high quality | ~185 MB | ~6 s | exact (≤1 px) | mean difference 0.6–1 out of 255 |
+| Lossless JPEG | ~230 MB | ~7 s | off by up to ±8 px horizontally, ±4 px vertically | identical |
+| High-quality JPEG | ~185 MB | ~6 s | exact (≤1 px) | mean difference 0.6–1 out of 255 |
 
 - **TIFF (uncompressed)**
   - Fastest to save and to open, and readable by every program.
@@ -92,19 +90,19 @@ The first three formats are lossless. Figures are for 12 sample photos of 24 MP 
 - **TIFF Deflate**
   - The same pixels as uncompressed TIFF, zip-compressed. Files are about 30% smaller.
   - Saving is much slower, because the compression runs on one CPU core.
-- **JPEG lossless**
+- **Lossless JPEG**
   - Cuts the original JPEG data without re-encoding.
   - A JPEG can only be cut along its compression blocks (16×8 px for this camera).
     The crop position is therefore rounded, which is the cause of the alignment error.
   - Not available with scale, rotation & perspective correction.
-- **JPEG high quality**
+- **High-quality JPEG**
   - Re-encodes a new JPEG at quality 98, with the same chroma subsampling as the
     original. It is **not lossless**, but the difference is practically invisible.
   - Alignment is exact, the files are slightly smaller than the originals, and the
     full EXIF is kept.
   - Works with scale, rotation & perspective correction.
 
-With **Koreksi skala, rotasi & perspektif**, photos from the reference position are still
+With **Correct scale, rotation & perspective**, photos from the reference position are still
 identical to the originals. Photos from corrected positions are interpolated.
 
 ## How detection works (fast for hundreds of photos)
@@ -122,7 +120,7 @@ identical to the originals. Photos from corrected positions are interpolated.
 - The fit gives every area of the background equal weight. Without this, a corner
   that is full of detail (such as a sign) would be aligned while the rest stays off.
 - Each position gets two transforms:
-  - shift + zoom + rotation, used for grouping and for *Crop saja*;
+  - shift + zoom + rotation, used for grouping and for *Crop only*;
   - a full perspective transform (homography), used when resampling. A camera that
     was put back pointing in a slightly different direction makes the photo slightly
     trapezoidal, which shift + zoom + rotation cannot undo.
@@ -131,12 +129,11 @@ identical to the originals. Photos from corrected positions are interpolated.
   throw away another side.
 - Residual on the sample set, measured on the background of the exported photos
   (full resolution): ≤0.8 px for Positions B and C, and ≤1.5 px for D. D's camera
-  moved about 50 px; without perspective correction, D was off by up to 3.5 px.
+  moved up to 83 px at the photo corners; without perspective correction, D was off by up to 3.5 px.
 - Objects at different distances from the camera shift by different amounts when
   the camera moves (parallax), so the residual cannot reach exactly zero.
-- The thresholds are in the toolbar: **Toleransi geser** (shift tolerance) and
-  **Jeda dicek** (gap that triggers a check). Click **Analisis ulang** (re-analyse)
-  after changing them.
+- The thresholds are in the toolbar: **Shift tolerance** and **Check gaps ≥** (the
+  pause that triggers a careful check). Click **Re-analyse** after changing them.
 
 ## Building
 

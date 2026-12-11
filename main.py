@@ -7,7 +7,7 @@ def selftest(folder, out):
     from pathlib import Path
     from photoalign import core
     photos, positions, warnings = core.analyse(core.list_images(Path(folder)), core.AnalysisSettings())
-    print(f"{len(photos)} foto, {len(positions)} posisi", warnings)
+    print(f"{len(photos)} photos, {len(positions)} positions", warnings)
     W, H = photos[0].width, photos[0].height
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)

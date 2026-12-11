@@ -67,7 +67,7 @@ class Task(QRunnable):
             res = self.fn(lambda f, m: self.signals.progress.emit(f, m), self.cancel_event.is_set)
             self.signals.done.emit(res)
         except core.Cancelled:
-            self.signals.failed.emit("Dibatalkan.")
+            self.signals.failed.emit("Cancelled.")
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.signals.failed.emit(f"{type(e).__name__}: {e}")
@@ -254,7 +254,7 @@ class ImageView(QGraphicsView):
 # --------------------------------------------------------------------------
 # Main window
 # --------------------------------------------------------------------------
-EMPTY_DESC = "Ukuran file: —<br>Waktu proses: —<br>Ketepatan alignment: —"
+EMPTY_DESC = "File size: —<br>Processing time: —<br>Alignment accuracy: —"
 
 
 class MainWindow(QMainWindow):
@@ -281,50 +281,50 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- UI
     def _build_ui(self):
-        tb = QToolBar("Utama")
+        tb = QToolBar("Main")
         tb.setMovable(False)
         self.addToolBar(tb)
-        a_folder = QAction("📂 Buka folder…", self)
+        a_folder = QAction("📂 Open folder…", self)
         a_folder.setShortcut(QKeySequence.Open)
         a_folder.triggered.connect(self.open_folder)
-        a_files = QAction("🖼 Pilih foto…", self)
+        a_files = QAction("🖼 Choose photos…", self)
         a_files.triggered.connect(self.open_files)
-        self.a_reanalyse = QAction("🔍 Analisis ulang", self)
+        self.a_reanalyse = QAction("🔍 Re-analyse", self)
         self.a_reanalyse.triggered.connect(self.reanalyse)
         for a in (a_folder, a_files, self.a_reanalyse):
             tb.addAction(a)
         tb.addSeparator()
-        tb.addWidget(QLabel(" Toleransi geser "))
+        tb.addWidget(QLabel(" Shift tolerance "))
         self.sp_tol = QDoubleSpinBox()
         self.sp_tol.setRange(0.5, 200)
         self.sp_tol.setValue(4.0)
         self.sp_tol.setSuffix(" px")
-        self.sp_tol.setToolTip("Perubahan lebih besar dari ini (di bagian mana pun dari foto) dianggap posisi kamera berubah.")
+        self.sp_tol.setToolTip("A change larger than this (anywhere in the photo) counts as a new camera position.")
         tb.addWidget(self.sp_tol)
-        tb.addWidget(QLabel("  Jeda dicek ≥ "))
+        tb.addWidget(QLabel("  Check gaps ≥ "))
         self.sp_gap = QDoubleSpinBox()
         self.sp_gap.setRange(0, 10000)
         self.sp_gap.setValue(5)
-        self.sp_gap.setSuffix(" menit")
-        self.sp_gap.setToolTip("Jeda waktu antar foto (EXIF) sebesar ini biasanya tanda ganti baterai: "
-                               "foto setelahnya selalu dicek teliti.")
+        self.sp_gap.setSuffix(" min")
+        self.sp_gap.setToolTip("A pause this long between photos (EXIF time) usually means a battery change: "
+                               "the photo after it is always checked carefully.")
         tb.addWidget(self.sp_gap)
 
         # left: positions/photos
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Foto", "Waktu", "Jeda", "Perubahan"])
+        self.tree.setHeaderLabels(["Photo", "Time", "Gap", "Change"])
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._tree_menu)
         self.tree.currentItemChanged.connect(self._tree_current)
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.tree.setIconSize(cv_icon_size())
-        left = QDockWidget("Posisi kamera", self)
+        left = QDockWidget("Camera positions", self)
         left.setFeatures(QDockWidget.DockWidgetMovable)
         lw = QWidget()
         ll = QVBoxLayout(lw)
         ll.setContentsMargins(4, 4, 4, 4)
-        hint = QLabel("Klik kanan foto untuk memindah ke posisi lain.")
+        hint = QLabel("Right-click photos to move them to another position.")
         hint.setStyleSheet("color: gray")
         ll.addWidget(self.tree)
         ll.addWidget(hint)
@@ -337,15 +337,15 @@ class MainWindow(QMainWindow):
         cl = QVBoxLayout(centre)
         cl.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
-        self.cb_overlay = QCheckBox("Overlay vs referensi")
-        self.cb_overlay.setToolTip("Merah = foto referensi, biru-hijau = foto ini, setelah diselaraskan.\n"
-                                   "Background (rangka, fondasi) abu-abu tanpa pinggiran warna = selaras.\n"
-                                   "Panel boleh berwarna: panelnya memang bergerak selama pengujian.")
+        self.cb_overlay = QCheckBox("Overlay vs reference")
+        self.cb_overlay.setToolTip("Red = reference photo, cyan = this photo, after alignment.\n"
+                                   "Background (frame, foundation) grey with no coloured fringes = aligned.\n"
+                                   "Colour on the panel is expected: the panel itself moves during the test.")
         self.cb_overlay.toggled.connect(lambda *_: self._refresh_view(fit=False))
-        b_fit = QPushButton("Pas layar")
+        b_fit = QPushButton("Fit to window")
         b_fit.clicked.connect(lambda: self.view.fit())
         bar.addWidget(self.cb_overlay)
-        legend = QLabel("  Kuning = area yang ditempati panel di semua foto · hijau putus-putus = hasil crop")
+        legend = QLabel("  Yellow = area the panel covers in any photo · dashed green = crop")
         legend.setStyleSheet("color: gray")
         bar.addWidget(legend)
         bar.addStretch(1)
@@ -362,19 +362,19 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(centre)
 
         # right: crop + output
-        right = QDockWidget("Crop dan simpan", self)
+        right = QDockWidget("Crop and save", self)
         right.setFeatures(QDockWidget.DockWidgetMovable)
         rw = QWidget()
         rl = QVBoxLayout(rw)
 
         gb = QGroupBox("Crop")
         f = QFormLayout(gb)
-        self.rb_crop = QRadioButton("Crop saja — piksel asli, tanpa resampling")
-        self.rb_resample = QRadioButton("Koreksi skala, rotasi && perspektif — resampling (Lanczos)")
+        self.rb_crop = QRadioButton("Crop only — original pixels, no resampling")
+        self.rb_resample = QRadioButton("Correct scale, rotation && perspective — resampling (Lanczos)")
         self.rb_crop.setChecked(True)
-        self.rb_resample.setToolTip("Untuk posisi yang zoom, rotasi, atau arah hadap kameranya berubah. "
-                                    "Foto di posisi itu diinterpolasi supaya background pas di seluruh foto; "
-                                    "foto di posisi referensi tetap crop murni.")
+        self.rb_resample.setToolTip("For positions where the camera's zoom, rotation or viewing direction changed. "
+                                    "Photos at those positions are interpolated so the background lines up across "
+                                    "the whole photo; photos at the reference position stay a pure crop.")
         g2 = QButtonGroup(self)
         g2.addButton(self.rb_crop)
         g2.addButton(self.rb_resample)
@@ -387,12 +387,12 @@ class MainWindow(QMainWindow):
         f.addRow(self.lbl_plan)
         rl.addWidget(gb)
 
-        gb2 = QGroupBox("Format output")
+        gb2 = QGroupBox("Output format")
         v2 = QVBoxLayout(gb2)
         self.fmt_buttons: dict[str, QRadioButton] = {}
         self.fmt_desc: dict[str, QLabel] = {}
         g3 = QButtonGroup(self)
-        hdr = QLabel("TIFF dan JPEG lossless <b>tanpa penurunan kualitas</b>.")
+        hdr = QLabel("TIFF and lossless JPEG lose <b>no quality</b>.")
         hdr.setWordWrap(True)
         v2.addWidget(hdr)
         for key, (label, _) in core.FORMATS.items():
@@ -414,7 +414,7 @@ class MainWindow(QMainWindow):
         v2.addWidget(self.lbl_fmt_note)
         rl.addWidget(gb2)
 
-        gb3 = QGroupBox("Simpan ke")
+        gb3 = QGroupBox("Save to")
         v3 = QVBoxLayout(gb3)
         h3 = QHBoxLayout()
         self.ed_out = QLineEdit()
@@ -429,7 +429,7 @@ class MainWindow(QMainWindow):
         v3.addWidget(self.lbl_disk)
         rl.addWidget(gb3)
 
-        self.b_run = QPushButton("✂  Crop semua foto")
+        self.b_run = QPushButton("✂  Crop all photos")
         self.b_run.setMinimumHeight(40)
         self.b_run.clicked.connect(self.run_export)
         rl.addWidget(self.b_run)
@@ -442,7 +442,7 @@ class MainWindow(QMainWindow):
         self.export_bar.setTextVisible(True)
         self.export_lbl = QLabel()
         self.export_lbl.setWordWrap(True)
-        b_stop = QPushButton("Batal")
+        b_stop = QPushButton("Cancel")
         b_stop.clicked.connect(self._cancel)
         ev.addWidget(self.export_bar)
         ev.addWidget(self.export_lbl)
@@ -458,11 +458,11 @@ class MainWindow(QMainWindow):
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(300)
         self.progress.setRange(0, 1000)
-        self.b_cancel = QPushButton("Batal")
+        self.b_cancel = QPushButton("Cancel")
         self.b_cancel.clicked.connect(self._cancel)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.b_cancel)
-        self.statusBar().showMessage("Buka folder berisi foto untuk mulai.")
+        self.statusBar().showMessage("Open a folder of photos to start.")
 
     # ------------------------------------------------------------- helpers
     @property
@@ -499,7 +499,7 @@ class MainWindow(QMainWindow):
 
     def _start(self, fn, on_done, label, big=False):
         if self.task is not None:
-            QMessageBox.information(self, "Sibuk", "Tunggu proses yang sedang berjalan selesai dulu.")
+            QMessageBox.information(self, "Busy", "Wait for the running task to finish first.")
             return
         t = Task(fn)
         t.signals.progress.connect(lambda f, m: (self.progress.setValue(int(f * 1000)),
@@ -528,7 +528,7 @@ class MainWindow(QMainWindow):
                 self.export_box.hide()
             self._set_busy(False)
             self.statusBar().showMessage(msg)
-            if msg != "Dibatalkan.":
+            if msg != "Cancelled.":
                 QMessageBox.warning(self, label, msg)
 
         t.signals.done.connect(done)
@@ -544,22 +544,22 @@ class MainWindow(QMainWindow):
     def _cancel(self):
         if self.task:
             self.task.cancel_event.set()
-            self.statusBar().showMessage("Membatalkan…")
+            self.statusBar().showMessage("Cancelling…")
 
     # -------------------------------------------------------------- input
     def open_folder(self):
-        d = QFileDialog.getExistingDirectory(self, "Pilih folder foto")
+        d = QFileDialog.getExistingDirectory(self, "Choose photo folder")
         if not d:
             return
         paths = core.list_images(Path(d))
         if not paths:
-            QMessageBox.information(self, "Kosong", "Tidak ada foto (jpg/tif/png) di folder itu.")
+            QMessageBox.information(self, "Empty", "No photos (jpg/tif/png) in that folder.")
             return
         self._load(paths)
 
     def open_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Pilih foto", "",
-                                                "Foto (*.jpg *.jpeg *.JPG *.JPEG *.tif *.tiff *.png)")
+        files, _ = QFileDialog.getOpenFileNames(self, "Choose photos", "",
+                                                "Photos (*.jpg *.jpeg *.JPG *.JPEG *.tif *.tiff *.png)")
         if files:
             self._load([Path(f) for f in files])
 
@@ -592,15 +592,15 @@ class MainWindow(QMainWindow):
             self._measure_formats()
             n_pos = len(positions)
             self.statusBar().showMessage(
-                f"{len(photos)} foto, {n_pos} posisi kamera — selesai dalam {time.time() - t0:.0f} detik.")
+                f"{len(photos)} photos, {n_pos} camera positions — done in {time.time() - t0:.0f} s.")
             if warnings:
-                QMessageBox.warning(self, "Perhatian", "\n\n".join(warnings))
+                QMessageBox.warning(self, "Note", "\n\n".join(warnings))
             if photos:
                 first = self.tree.topLevelItem(0)
                 self.tree.setCurrentItem(first.child(0) if first and first.childCount() else first)
                 self.view.fit()
 
-        self._start(fn, done, "Menganalisis foto")
+        self._start(fn, done, "Analysing photos")
 
     def _measure_formats(self):
         """Save one real photo in every format (in the background) to time it and size it."""
@@ -643,7 +643,7 @@ class MainWindow(QMainWindow):
             by_pos.setdefault(ph.pos, []).append(ph)
         for i, pos in enumerate(self.positions):
             items = by_pos.get(pos.pid, [])
-            top = QTreeWidgetItem([f"{pos.label} — {len(items)} foto  ·  {self._pos_desc(pos, i)}"])
+            top = QTreeWidgetItem([f"{pos.label} — {len(items)} photos  ·  {self._pos_desc(pos, i)}"])
             top.setData(0, Qt.UserRole, ("pos", pos.pid))
             top.setForeground(0, QBrush(pos_color(i)))
             f = top.font(0)
@@ -654,12 +654,12 @@ class MainWindow(QMainWindow):
             for ph in items:
                 gap = ""
                 if ph.gap_s is not None:
-                    gap = (f"{ph.gap_s / 60:.0f} mnt" if ph.gap_s >= 60 else f"{ph.gap_s:.0f} dtk")
+                    gap = (f"{ph.gap_s / 60:.0f} min" if ph.gap_s >= 60 else f"{ph.gap_s:.0f} s")
                     if ph.gap_s >= self.sp_gap.value() * 60:
                         gap = "⏱ " + gap
                 chg = ""
                 if ph.checked and ph.change_prev is not None:
-                    chg = "tidak cocok" if math.isinf(ph.change_prev) else f"{ph.change_prev:.1f} px"
+                    chg = "no match" if math.isinf(ph.change_prev) else f"{ph.change_prev:.1f} px"
                 elif ph.shift_prev is not None:
                     chg = f"~{math.hypot(*ph.shift_prev):.1f} px"
                 it = QTreeWidgetItem([ph.name, ph.time.strftime("%Y-%m-%d %H:%M:%S"), gap, chg])
@@ -676,12 +676,12 @@ class MainWindow(QMainWindow):
 
     def _pos_desc(self, pos: Position, i: int) -> str:
         if i == 0 and np.allclose(pos.M, core.IDENTITY):
-            return "referensi"
+            return "reference"
         c = self._box_center()
         dx, dy = pos.shift_at(c)
-        s = f"geser ({dx:+d}, {dy:+d}) px"
+        s = f"shift ({dx:+d}, {dy:+d}) px"
         if abs(pos.scale - 1) > 1e-4:
-            s += f" · skala {pos.scale * 100:.2f}%"
+            s += f" · scale {pos.scale * 100:.2f}%"
         if abs(pos.angle) > 0.005:
             s += f" · rot {pos.angle:+.3f}°"
         return s
@@ -719,12 +719,12 @@ class MainWindow(QMainWindow):
         if not sel or self.task:
             return
         m = QMenu(self)
-        sub = m.addMenu(f"Pindahkan {len(sel)} foto ke")
+        sub = m.addMenu(f"Move {len(sel)} photo(s) to")
         for pos in self.positions:
             a = sub.addAction(pos.label)
             a.triggered.connect(lambda _=False, pid=pos.pid: self._move(sel, pid))
         sub.addSeparator()
-        a_new = sub.addAction("Posisi baru (ukur otomatis)")
+        a_new = sub.addAction("New position (measured automatically)")
         a_new.triggered.connect(lambda: self._move_new(sel))
         m.exec(self.tree.viewport().mapToGlobal(point))
 
@@ -738,13 +738,13 @@ class MainWindow(QMainWindow):
         target = photos[0]
 
         def fn(progress, cancelled):
-            progress(0.3, "Mengukur posisi baru…")
+            progress(0.3, "Measuring the new position…")
             return core.align_photo(ref, target)
 
         def done(M):
             if M is None:
-                QMessageBox.warning(self, "Gagal", "Foto tidak bisa dicocokkan otomatis; "
-                                    "dibuat tanpa geser, silakan koreksi manual.")
+                QMessageBox.warning(self, "Failed", "The photo could not be matched automatically; "
+                                    "the new position was created without a shift.")
                 M = core.IDENTITY.copy()
             pos = Position(pid=self.next_pid, M=compose_ref(self.positions[0].M, M))
             self.next_pid += 1
@@ -753,7 +753,7 @@ class MainWindow(QMainWindow):
                 p.pos = pos.pid
             self._cleanup_positions()
 
-        self._start(fn, done, "Mengukur posisi")
+        self._start(fn, done, "Measuring position")
 
     def _cleanup_positions(self):
         used = {p.pos for p in self.photos}
@@ -808,40 +808,40 @@ class MainWindow(QMainWindow):
         p = self.plan
         lines = []
         if p is None:
-            lines.append("<b style='color:#e15759'>Foto-foto ini tidak punya area yang sama sekali "
-                         "terlihat di semua posisi, jadi tidak bisa di-crop bersama. Cek pengelompokan "
-                         "posisi di panel kiri.</b>")
+            lines.append("<b style='color:#e15759'>These photos share no area that is visible at "
+                         "every position, so they cannot be cropped together. Check the position "
+                         "grouping in the left panel.</b>")
         else:
             lost = 100 * (1 - p.w * p.h / (self.W * self.H))
-            lines.append(f"Ukuran hasil: <b>{p.w} × {p.h}</b> px (terpotong {lost:.1f}% luas)")
+            lines.append(f"Output size: <b>{p.w} × {p.h}</b> px ({lost:.1f}% of the area cut away)")
             ml, mt, mr, mb = p.margins
             if min(p.margins) >= 0:
-                lines.append(f"<span style='color:#59a14f'>✔ Panel masuk penuh di semua foto, ditambah "
-                             f"sisa {min(ml, mr)}–{max(ml, mr)} px kiri/kanan dan {min(mt, mb)}–{max(mt, mb)} px "
-                             f"atas/bawah.</span>")
+                lines.append(f"<span style='color:#59a14f'>✔ The panel is fully inside every photo, with "
+                             f"{min(ml, mr)}–{max(ml, mr)} px to spare left/right and {min(mt, mb)}–{max(mt, mb)} px "
+                             f"top/bottom.</span>")
             else:
-                lines.append("<span style='color:#f28e2b'>Sebagian tepi panel tidak terlihat di "
-                             "semua foto, jadi ikut terpotong di sisi itu.</span>")
+                lines.append("<span style='color:#f28e2b'>Part of the panel's edge is not visible in "
+                             "every photo, so it is cut off on that side.</span>")
             ox, oy = p.offcenter
             if abs(ox) >= 1 or abs(oy) >= 1:
-                lines.append(f"<span style='color:gray'>Layar eksperimen bergeser {abs(ox):.0f} px horizontal, "
-                             f"{abs(oy):.0f} px vertikal dari tengah crop (foto tidak cukup lebar untuk "
-                             f"tepat di tengah).</span>")
+                lines.append(f"<span style='color:gray'>The panel area sits {abs(ox):.0f} px horizontally and "
+                             f"{abs(oy):.0f} px vertically off the crop centre (the photos are not wide "
+                             f"enough to centre it exactly).</span>")
             if p.mode == "crop":
                 bad = [(self._pos(pid), e) for pid, e in p.edge_err.items() if e > 2]
                 for pos, e in bad:
                     why = ""
                     if abs(pos.scale - 1) > 2e-4 or abs(pos.angle) > 0.01:
-                        why = f" (skala {pos.scale * 100:.2f}%, rot {pos.angle:+.3f}°)"
+                        why = f" (scale {pos.scale * 100:.2f}%, rot {pos.angle:+.3f}°)"
                     elif p.lossless_jpeg:
-                        why = " (pembulatan blok JPEG)"
-                    lines.append(f"<span style='color:#f28e2b'>⚠ {pos.label}: tepi crop meleset "
-                                 f"s/d {e:.0f} px{why}</span>")
+                        why = " (JPEG block rounding)"
+                    lines.append(f"<span style='color:#f28e2b'>⚠ {pos.label}: crop edges off by "
+                                 f"up to {e:.0f} px{why}</span>")
                 if any(abs(pos.scale - 1) > 2e-4 or abs(pos.angle) > 0.01 for pos, _ in bad):
-                    lines.append("Pilih <i>Koreksi skala, rotasi & perspektif</i> supaya seluruh area pas.")
+                    lines.append("Choose <i>Correct scale, rotation & perspective</i> to line up the whole area.")
             else:
                 n_rs = sum(1 for ph in self.photos if ph.pos in p.warp)
-                lines.append(f"{n_rs} foto diresampling, {len(self.photos) - n_rs} foto crop murni.")
+                lines.append(f"{n_rs} photos resampled, {len(self.photos) - n_rs} photos pure crop.")
         self.lbl_plan.setText("<br>".join(lines))
         self._update_estimates()
         self._fill_tree()
@@ -861,27 +861,27 @@ class MainWindow(QMainWindow):
         mx, my = (max(m[0] for m in jp), max(m[1] for m in jp)) if jp else (8, 8)
         for k in core.FORMATS:
             if k == "jpeg" and self._mode() == "resample":
-                self.fmt_desc[k].setText("Tidak tersedia saat <i>Koreksi skala, rotasi & perspektif</i>.")
+                self.fmt_desc[k].setText("Not available with <i>Correct scale, rotation & perspective</i>.")
                 continue
-            size = f"±{core.human(est[k])} ({core.human(est[k] / n)}/foto)" if est[k] else "menghitung…"
+            size = f"±{core.human(est[k])} ({core.human(est[k] / n)}/photo)" if est[k] else "measuring…"
             if self.bench is None:
-                dur = "menghitung…"
+                dur = "measuring…"
             elif k in self.bench:
                 dur = core.human_time(core.total_seconds(self.bench[k][0], k, self._mode(), n))
             else:
                 dur = "—"
             if k == "jpeg" and self._mode() == "crop":
-                acc = f"meleset maks. ±{mx // 2} px horizontal, ±{my // 2} px vertikal"
+                acc = f"off by up to ±{mx // 2} px horizontally, ±{my // 2} px vertically"
             else:
-                acc = "tepat (≤1 px)"
-            self.fmt_desc[k].setText(f"Ukuran file: {size}<br>Waktu proses: {dur}<br>Ketepatan alignment: {acc}")
+                acc = "exact (≤1 px)"
+            self.fmt_desc[k].setText(f"File size: {size}<br>Processing time: {dur}<br>Alignment accuracy: {acc}")
         notes = []
         if self._fmt() == "jpeg":
             n_nonjpeg = sum(1 for ph in self.photos if not ph.is_jpeg)
             if n_nonjpeg:
-                notes.append(f"{n_nonjpeg} foto bukan JPEG akan disimpan sebagai TIFF.")
+                notes.append(f"{n_nonjpeg} non-JPEG photos will be saved as TIFF.")
             if not core.find_jpegtran():
-                notes.append("jpegtran tidak ditemukan: memakai mode cadangan (lebih lambat, hasil sama).")
+                notes.append("jpegtran not found: using the built-in fallback (slower, identical result).")
         self.lbl_fmt_note.setText("\n".join(notes))
         self._update_disk()
 
@@ -901,15 +901,15 @@ class MainWindow(QMainWindow):
         need = None
         if self.plan and self.photos:
             need = core.estimates(self.photos, self.plan.w, self.plan.h, self.deflate_ratio, self.hq_ratio)[self._fmt()]
-        s = f"Ruang kosong: {core.human(free)}"
+        s = f"Free space: {core.human(free)}"
         if need:
-            s += f"  ·  butuh ±{core.human(need)}"
+            s += f"  ·  needs ±{core.human(need)}"
             if need > free * 0.95:
-                s = f"<span style='color:#e15759'>{s} — tidak cukup!</span>"
+                s = f"<span style='color:#e15759'>{s} — not enough!</span>"
         self.lbl_disk.setText(s)
 
     def _choose_out(self):
-        d = QFileDialog.getExistingDirectory(self, "Folder hasil", self.ed_out.text())
+        d = QFileDialog.getExistingDirectory(self, "Output folder", self.ed_out.text())
         if d:
             self.ed_out.setText(d)
 
@@ -968,13 +968,13 @@ class MainWindow(QMainWindow):
 
         info = f"<b>{ph.name}</b> — {pos.label}"
         if idx == 0 and np.allclose(pos.M, core.IDENTITY):
-            info += " (referensi)"
+            info += " (reference)"
         else:
             info += " · " + self._pos_desc(pos, idx)
         if p is not None and p.mode == "crop":
             e = p.edge_err.get(pos.pid, 0)
             if e > 0.5:
-                info += f" · tepi crop meleset s/d {e:.0f} px"
+                info += f" · crop edges off by up to {e:.0f} px"
         self.lbl_view.setText(info)
 
     def _overlay(self, ph: Photo, pos: Position, img: np.ndarray) -> np.ndarray:
@@ -1003,27 +1003,27 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- export
     def run_export(self):
         if not self.photos:
-            QMessageBox.information(self, "Belum ada foto", "Buka folder atau pilih foto dulu.")
+            QMessageBox.information(self, "No photos yet", "Open a folder or choose photos first.")
             return
         if self.plan is None:
-            QMessageBox.warning(self, "Tidak bisa crop",
-                                "Tidak ada area yang terlihat di semua foto, jadi tidak bisa di-crop "
-                                "bersama. Cek pengelompokan posisi di panel kiri.")
+            QMessageBox.warning(self, "Cannot crop",
+                                "No area is visible in every photo, so they cannot be cropped "
+                                "together. Check the position grouping in the left panel.")
             return
         out_txt = self.ed_out.text().strip()
         if not out_txt:
-            QMessageBox.information(self, "Folder hasil", "Pilih folder hasil dulu.")
+            QMessageBox.information(self, "Output folder", "Choose an output folder first.")
             return
         out = Path(out_txt)
         try:
             out.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            QMessageBox.warning(self, "Folder hasil", str(e))
+            QMessageBox.warning(self, "Output folder", str(e))
             return
         if out.resolve() in self.in_dirs:
-            QMessageBox.warning(self, "Folder hasil",
-                                "Folder hasil tidak boleh sama dengan folder foto asli "
-                                "(supaya foto asli tidak tertimpa). Pilih folder lain.")
+            QMessageBox.warning(self, "Output folder",
+                                "The output folder must not be the folder of the original photos "
+                                "(so the originals are never overwritten). Choose another folder.")
             return
         fmt = self._fmt()
         ext = core.FORMATS[fmt][1]
@@ -1031,15 +1031,15 @@ class MainWindow(QMainWindow):
                  if (out / core.out_name(ph.path, ext)).exists()
                  or (out / core.out_name(ph.path, ".tif")).exists()]
         if exist:
-            r = QMessageBox.question(self, "Timpa?", f"{len(exist)} file sudah ada di folder hasil. Timpa?")
+            r = QMessageBox.question(self, "Overwrite?", f"{len(exist)} files already exist in the output folder. Overwrite?")
             if r != QMessageBox.Yes:
                 return
         names = {}
         for ph in self.photos:
             n = core.out_name(ph.path, ext)
             if n in names:
-                QMessageBox.warning(self, "Nama bentrok",
-                                    f"{ph.name} dan {names[n].name} menghasilkan nama yang sama ({n}).")
+                QMessageBox.warning(self, "Name clash",
+                                    f"{ph.name} and {names[n].name} would get the same output name ({n}).")
                 return
             names[n] = ph
 
@@ -1065,7 +1065,7 @@ class MainWindow(QMainWindow):
                     el = time.time() - t0
                     eta = el / done_n * (len(photos) - done_n)
                     progress(done_n / len(photos),
-                             f"Menyimpan {done_n}/{len(photos)} — sisa ±{eta / 60:.1f} menit")
+                             f"Saving {done_n}/{len(photos)} — about {eta / 60:.1f} min left")
             core.write_log(out / "crop_log.csv", photos, positions, plan, fmt)
             if cancelled():
                 raise core.Cancelled()
@@ -1073,16 +1073,16 @@ class MainWindow(QMainWindow):
 
         def done(res):
             errors, dt = res
-            msg = f"Selesai: {len(photos) - len(errors)} foto disimpan ke\n{out}\nwaktu {dt / 60:.1f} menit."
-            msg += "\n\nDetail crop tiap foto ada di crop_log.csv."
+            msg = f"Done: {len(photos) - len(errors)} photos saved to\n{out}\nin {dt / 60:.1f} min."
+            msg += "\n\nThe crop details of every photo are in crop_log.csv."
             if errors:
-                msg += f"\n\n{len(errors)} gagal:\n" + "\n".join(errors[:10])
-                QMessageBox.warning(self, "Selesai dengan error", msg)
+                msg += f"\n\n{len(errors)} failed:\n" + "\n".join(errors[:10])
+                QMessageBox.warning(self, "Done with errors", msg)
             else:
-                QMessageBox.information(self, "Selesai", msg)
-            self.statusBar().showMessage(f"Selesai — {out}")
+                QMessageBox.information(self, "Done", msg)
+            self.statusBar().showMessage(f"Done — {out}")
 
-        self._start(fn, done, "Menyimpan hasil crop", big=True)
+        self._start(fn, done, "Saving cropped photos", big=True)
 
 
 def _guarded(cancelled, fn, *args):

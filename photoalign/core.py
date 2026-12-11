@@ -143,7 +143,7 @@ def imread(path: Path, flags: int) -> np.ndarray:
     data = np.fromfile(str(path), dtype=np.uint8)
     img = cv2.imdecode(data, flags | cv2.IMREAD_IGNORE_ORIENTATION)
     if img is None:
-        raise IOError(f"Tidak bisa membaca {path}")
+        raise IOError(f"Cannot read {path}")
     return img
 
 
@@ -417,7 +417,7 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
         if cancelled():
             raise Cancelled()
 
-    report(0, "Membaca metadata…")
+    report(0, "Reading metadata…")
     with ThreadPoolExecutor(WORKERS) as ex:
         photos = list(ex.map(read_meta, paths))
     photos.sort(key=lambda p: (p.time, p.name))
@@ -426,11 +426,11 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
     if len(sizes) > 1:
         common = max(sizes, key=lambda s: sum((p.width, p.height) == s for p in photos))
         odd = [p for p in photos if (p.width, p.height) != common]
-        warnings.append(f"{len(odd)} foto beda resolusi dan diabaikan: "
+        warnings.append(f"{len(odd)} photos have a different resolution and were skipped: "
                         + ", ".join(p.name for p in odd[:5]) + ("…" if len(odd) > 5 else ""))
         photos = [p for p in photos if (p.width, p.height) == common]
     if not photos:
-        return [], [], warnings + ["Tidak ada foto yang bisa diproses."]
+        return [], [], warnings + ["No photos could be processed."]
 
     W, H = photos[0].width, photos[0].height
     n = len(photos)
@@ -450,12 +450,12 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
                 photos[i].shift_prev = (dx * s, dy * s)
                 photos[i].response_prev = r
             prev = img
-            report(0.02 + 0.63 * (i + 1) / n, f"Membandingkan foto {i + 1}/{n}")
+            report(0.02 + 0.63 * (i + 1) / n, f"Comparing photo {i + 1}/{n}")
     del prev
     no_panel = [p for p in photos if p.panel is None]
     if no_panel:
-        warnings.append(f"Layar eksperimen tidak terdeteksi di {len(no_panel)} foto "
-                        f"(mis. {no_panel[0].name}); foto itu diselaraskan memakai seluruh isinya.")
+        warnings.append(f"The experiment panel was not found in {len(no_panel)} photos "
+                        f"(e.g. {no_panel[0].name}); those photos are aligned using their whole content.")
 
     # 2) verify suspicious pairs with features
     gap_s = st.gap_min * 60
@@ -485,7 +485,7 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
                 changes.add(i)
         for j in [j for j in feat_cache if j < i - 1]:
             del feat_cache[j]
-        report(0.65 + 0.15 * (k + 1) / max(1, len(suspects)), f"Memeriksa perubahan {k + 1}/{len(suspects)}")
+        report(0.65 + 0.15 * (k + 1) / max(1, len(suspects)), f"Checking change {k + 1}/{len(suspects)}")
 
     # 3) transform of each run vs. the first photo, then merge runs
     #    (at 1/2 resolution, background only, for precision)
@@ -499,11 +499,11 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
         else:
             M, Hm, n_in = measure(ref_feat, fine_features(photos[s]), FINE_SCALE)
             if M is None:
-                warnings.append(f"Tidak bisa mencocokkan {photos[s].name} dengan foto pertama; "
-                                "posisinya dianggap sama, cek & koreksi manual.")
+                warnings.append(f"Could not match {photos[s].name} with the first photo; "
+                                "it is treated as the same position. Check it with the overlay.")
                 M = IDENTITY.copy()
             run_M.append(M); run_H.append(Hm); run_inl.append(n_in)
-        report(0.80 + 0.20 * (k + 1) / len(starts), f"Menyelaraskan posisi {k + 1}/{len(starts)}")
+        report(0.80 + 0.20 * (k + 1) / len(starts), f"Aligning position {k + 1}/{len(starts)}")
 
     clusters: list[list[int]] = []
     for k, M in enumerate(run_M):
@@ -530,7 +530,7 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
 
 def relabel(positions: list[Position]):
     for i, p in enumerate(positions):
-        p.label = "Posisi " + (chr(ord("A") + i) if i < 26 else str(i + 1))
+        p.label = "Position " + (chr(ord("A") + i) if i < 26 else str(i + 1))
 
 
 def detect_panel(photo: Photo) -> tuple[int, int, int, int] | None:
@@ -861,11 +861,11 @@ def total_seconds(per_photo: float, fmt: str, mode: str, n: int) -> float:
 
 def human_time(sec: float) -> str:
     if sec < 60:
-        return f"±{max(1, round(sec))} detik"
+        return f"±{max(1, round(sec))} s"
     m = round(sec / 60)
     if m < 60:
-        return f"±{m} menit"
-    return f"±{m // 60} jam {m % 60} menit"
+        return f"±{m} min"
+    return f"±{m // 60} h {m % 60} min"
 
 
 def human(n) -> str:
@@ -881,10 +881,10 @@ def human(n) -> str:
 # Export
 # --------------------------------------------------------------------------
 FORMATS = {
-    "tiff": ("TIFF tanpa kompresi", ".tif"),
-    "tiff_deflate": ("TIFF Deflate (dikompres lossless)", ".tif"),
-    "jpeg": ("JPEG lossless (tanpa encode ulang)", ".jpg"),
-    "jpeg_hq": ("JPEG kualitas tinggi (encode ulang, tidak lossless)", ".jpg"),
+    "tiff": ("TIFF (uncompressed)", ".tif"),
+    "tiff_deflate": ("TIFF Deflate (lossless compression)", ".tif"),
+    "jpeg": ("Lossless JPEG (no re-encoding)", ".jpg"),
+    "jpeg_hq": ("High-quality JPEG (re-encoded, not lossless)", ".jpg"),
 }
 # Camera JPEGs are ~quality 99. 98 with the source's own chroma subsampling stays
 # within ~0.6 grey levels on average (max ~7) at a size slightly below the original.
@@ -961,7 +961,7 @@ def _write_tiff(src: Path, dst: Path, plan: CropPlan, pid: int, compression):
     params = [cv2.IMWRITE_TIFF_COMPRESSION, 8 if compression else 1]
     ok, buf = cv2.imencode(".tif", out, params)
     if not ok:
-        raise IOError(f"Gagal menulis {dst}")
+        raise IOError(f"Could not write {dst}")
     buf.tofile(str(dst))
 
 
@@ -1077,7 +1077,7 @@ def _crop_jpeg_raw(src: Path, dst: Path, box, jpegtran: str | None):
                            capture_output=True,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode != 0:
-            raise RuntimeError(r.stderr.decode(errors="replace").strip() or "jpegtran gagal")
+            raise RuntimeError(r.stderr.decode(errors="replace").strip() or "jpegtran failed")
         return
     _crop_jpeg_dct(src, dst, box)
 
@@ -1091,7 +1091,7 @@ def _crop_jpeg_dct(src: Path, dst: Path, box):
     vmax, hmax = int(sf[:, 0].max()), int(sf[:, 1].max())
     mw, mh = 8 * hmax, 8 * vmax
     if x % mw or y % mh:
-        raise ValueError("Posisi crop tidak sejajar blok JPEG")
+        raise ValueError("Crop position is not aligned to the JPEG blocks")
     mx, my = x // mw, y // mh
     nx, ny = math.ceil(w / mw), math.ceil(h / mh)
     comps = [d.Y, d.Cb, d.Cr] if d.has_chrominance else [d.Y]
