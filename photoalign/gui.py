@@ -182,7 +182,6 @@ class BoxItem(QGraphicsObject):
 
 
 class ImageView(QGraphicsView):
-    nudge = Signal(int, int)
 
     def __init__(self):
         super().__init__()
@@ -241,14 +240,6 @@ class ImageView(QGraphicsView):
         self.scale(f, f)
         self.box.prepareGeometryChange()
 
-    def keyPressEvent(self, e):
-        step = 10 if e.modifiers() & Qt.ShiftModifier else 1
-        keys = {Qt.Key_Left: (-step, 0), Qt.Key_Right: (step, 0), Qt.Key_Up: (0, -step), Qt.Key_Down: (0, step)}
-        if e.key() in keys:
-            self.nudge.emit(*keys[e.key()])
-            return
-        super().keyPressEvent(e)
-
     def mousePressEvent(self, e):
         item = self.itemAt(e.position().toPoint())
         if item is self.box and self.box._hit(self.mapToScene(e.position().toPoint())):
@@ -284,8 +275,6 @@ class MainWindow(QMainWindow):
         self._bench_gen = 0
         self.view_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
         self.current: Photo | None = None
-        self.panel_ref = None
-        self._realign_pending = False
         self.in_dirs: set[Path] = set()
         self._build_ui()
         self._set_busy(False)
@@ -350,12 +339,13 @@ class MainWindow(QMainWindow):
         bar = QHBoxLayout()
         self.cb_overlay = QCheckBox("Overlay vs referensi")
         self.cb_overlay.setToolTip("Merah = foto referensi, biru-hijau = foto ini, setelah diselaraskan.\n"
-                                   "Kalau abu-abu (tanpa pinggiran warna), alignment pas.")
+                                   "Background (rangka, fondasi) abu-abu tanpa pinggiran warna = selaras.\n"
+                                   "Panel boleh berwarna: panelnya memang bergerak selama pengujian.")
         self.cb_overlay.toggled.connect(lambda *_: self._refresh_view(fit=False))
         b_fit = QPushButton("Pas layar")
         b_fit.clicked.connect(lambda: self.view.fit())
         bar.addWidget(self.cb_overlay)
-        legend = QLabel("  Kuning = layar eksperimen (terdeteksi otomatis) · hijau putus-putus = hasil crop")
+        legend = QLabel("  Kuning = area yang ditempati panel di semua foto · hijau putus-putus = hasil crop")
         legend.setStyleSheet("color: gray")
         bar.addWidget(legend)
         bar.addStretch(1)
@@ -380,10 +370,11 @@ class MainWindow(QMainWindow):
         gb = QGroupBox("Crop")
         f = QFormLayout(gb)
         self.rb_crop = QRadioButton("Crop saja — piksel asli, tanpa resampling")
-        self.rb_resample = QRadioButton("Koreksi skala && rotasi — resampling (Lanczos)")
+        self.rb_resample = QRadioButton("Koreksi skala, rotasi && perspektif — resampling (Lanczos)")
         self.rb_crop.setChecked(True)
-        self.rb_resample.setToolTip("Untuk posisi yang zoom/rotasinya berubah. Piksel diinterpolasi "
-                                    "(kualitas sedikit berubah), output TIFF.")
+        self.rb_resample.setToolTip("Untuk posisi yang zoom, rotasi, atau arah hadap kameranya berubah. "
+                                    "Foto di posisi itu diinterpolasi supaya background pas di seluruh foto; "
+                                    "foto di posisi referensi tetap crop murni.")
         g2 = QButtonGroup(self)
         g2.addButton(self.rb_crop)
         g2.addButton(self.rb_resample)
@@ -584,21 +575,11 @@ class MainWindow(QMainWindow):
         t0 = time.time()
 
         def fn(progress, cancelled):
-            photos, positions, warnings = core.analyse(paths, st, progress, cancelled)
-            panel = None
-            if photos:
-                progress(1.0, "Mencari layar eksperimen…")
-                ref = next(p for p in photos if p.pos == positions[0].pid)
-                try:
-                    panel = core.detect_panel(ref)
-                except Exception:  # noqa: BLE001
-                    panel = None
-            return photos, positions, warnings, panel
+            return core.analyse(paths, st, progress, cancelled)
 
         def done(res):
-            photos, positions, warnings, panel = res
+            photos, positions, warnings = res
             self.photos, self.positions = photos, positions
-            self.panel_ref = self._panel_to_ref(panel)
             self.next_pid = max((p.pid for p in positions), default=-1) + 1
             self.view_cache.clear()
             self.box_ref = None
@@ -618,95 +599,8 @@ class MainWindow(QMainWindow):
                 first = self.tree.topLevelItem(0)
                 self.tree.setCurrentItem(first.child(0) if first and first.childCount() else first)
                 self.view.fit()
-                self.align_to_box()
 
         self._start(fn, done, "Menganalisis foto")
-
-    def _panel_to_ref(self, panel):
-        """Detected panel (reference photo coords) -> reference frame, clipped to the shared area."""
-        if not panel or not self.positions:
-            return None
-        inv = self.positions[0].inverse()
-        c = cv2.transform(np.array([[[panel[0], panel[1]], [panel[2], panel[3]]]], np.float64), inv)[0]
-        ox0, oy0, ox1, oy1 = core.overlap_box(self.positions, self.W, self.H)
-        x0, y0 = max(c[0, 0], ox0), max(c[0, 1], oy0)
-        x1, y1 = min(c[1, 0], ox1), min(c[1, 1], oy1)
-        if x1 - x0 < 50 or y1 - y0 < 50:
-            return None
-        return (float(x0), float(y0), float(x1), float(y1))
-
-    # ------------------------------------------------- align to box content
-    def align_to_box(self):
-        """Re-measure every position using only what is inside the important box."""
-        if not self.positions or not self.box_ref or len(self.positions) < 2:
-            return
-        if self.task is not None:
-            self._realign_pending = True
-            return
-        self._realign_pending = False
-        box = tuple(self.box_ref)
-        ref_pos = self.positions[0]
-        ref = next(p for p in self.photos if p.pos == ref_pos.pid)
-        jobs = []
-        for pos in self.positions[1:]:
-            if pos.edited:
-                continue
-            rep = next((p for p in self.photos if p.pos == pos.pid), None)
-            if rep is not None:
-                jobs.append((pos.pid, rep, pos.M_auto.copy()))
-
-        def fn(progress, cancelled):
-            out = {}
-            for i, (pid, rep, M0) in enumerate(jobs):
-                progress(i / max(1, len(jobs)), f"Menyelaraskan ke isi kotak {i + 1}/{len(jobs)}…")
-                if cancelled():
-                    raise core.Cancelled()
-                M, n = core.align_in_box(ref, ref_pos.M, rep, M0, box)
-                out[pid] = (M, n, M0)
-            return out
-
-        def done(res):
-            for pos in self.positions:
-                pos.box_status = None
-            for pid, (M, n, M0) in res.items():
-                try:
-                    pos = self._pos(pid)
-                except StopIteration:
-                    continue
-                if M is None:
-                    pos.M = M0.copy()  # fall back to the whole-photo measurement
-                    pos.box_status = ("fail", 0.0)
-                    continue
-                d = core.box_disp(M0, M, box)
-                pos.M = M
-                pos.box_status = ("moved" if d >= 1.0 else "ok", d)
-            for pos in self.positions[1:]:
-                if pos.edited:
-                    pos.box_status = ("manual", 0.0)
-            self._show_align_result()
-            self._after_geometry_change()
-            if self._realign_pending:
-                self.align_to_box()
-
-        self._start(fn, done, "Menyelaraskan ke isi kotak")
-
-    def _show_align_result(self):
-        parts = []
-        for pos in self.positions[1:]:
-            st = getattr(pos, "box_status", None)
-            if not st:
-                continue
-            kind, d = st
-            if kind == "ok":
-                parts.append(f"<span style='color:#59a14f'>✔ {pos.label}: sudah pas (beda {d:.1f} px dari hasil seluruh foto)</span>")
-            elif kind == "moved":
-                parts.append(f"<span style='color:#f28e2b'>↔ {pos.label}: digeser {d:.1f} px supaya isi kotak pas</span>")
-            elif kind == "manual":
-                parts.append(f"<span style='color:gray'>{pos.label}: koreksi manual dipertahankan</span>")
-            else:
-                parts.append(f"<span style='color:#e15759'>✖ {pos.label}: isi kotak kurang detail, "
-                             f"dipakai hasil seluruh foto — cek pakai overlay</span>")
-        self.align_note = "<br>".join(parts)
 
     def _measure_formats(self):
         """Save one real photo in every format (in the background) to time it and size it."""
@@ -790,8 +684,6 @@ class MainWindow(QMainWindow):
             s += f" · skala {pos.scale * 100:.2f}%"
         if abs(pos.angle) > 0.005:
             s += f" · rot {pos.angle:+.3f}°"
-        if pos.edited:
-            s += " · dikoreksi"
         return s
 
     def _tree_current(self, item, _prev):
@@ -870,6 +762,7 @@ class MainWindow(QMainWindow):
         self._after_geometry_change()
 
     def _after_geometry_change(self):
+        self._reset_box(update=False)
         self._fill_tree()
         self._update_plan()
 
@@ -880,17 +773,14 @@ class MainWindow(QMainWindow):
         x0, y0, x1, y1 = self.box_ref
         return ((x0 + x1) / 2, (y0 + y1) / 2)
 
-    def _reset_box(self, update=True, whole=False):
+    def _reset_box(self, update=True):
+        """The yellow box: everything the panel covers in any photo (reference frame)."""
         if not self.positions:
             return
-        if getattr(self, "panel_ref", None) and not whole:
-            self.box_ref = self.panel_ref
-        else:
-            self.box_ref = core.default_box(self.positions, self.W, self.H, 0,
-                                            self._mode(), self._mcu())
+        self.box_ref = core.panel_area(self.photos, self.positions, self.W, self.H) or \
+            core.default_box(self.positions, self.W, self.H, 0, self._mode(), self._mcu())
         if update:
             self._update_plan()
-            self.align_to_box()
 
     def _box_in_image(self, pos: Position) -> QRectF:
         x0, y0, x1, y1 = self.box_ref
@@ -926,11 +816,11 @@ class MainWindow(QMainWindow):
             lines.append(f"Ukuran hasil: <b>{p.w} × {p.h}</b> px (terpotong {lost:.1f}% luas)")
             ml, mt, mr, mb = p.margins
             if min(p.margins) >= 0:
-                lines.append(f"<span style='color:#59a14f'>✔ Seluruh layar eksperimen masuk, ditambah "
+                lines.append(f"<span style='color:#59a14f'>✔ Panel masuk penuh di semua foto, ditambah "
                              f"sisa {min(ml, mr)}–{max(ml, mr)} px kiri/kanan dan {min(mt, mb)}–{max(mt, mb)} px "
                              f"atas/bawah.</span>")
             else:
-                lines.append("<span style='color:#f28e2b'>Sebagian tepi layar eksperimen tidak terlihat di "
+                lines.append("<span style='color:#f28e2b'>Sebagian tepi panel tidak terlihat di "
                              "semua foto, jadi ikut terpotong di sisi itu.</span>")
             ox, oy = p.offcenter
             if abs(ox) >= 1 or abs(oy) >= 1:
@@ -948,7 +838,7 @@ class MainWindow(QMainWindow):
                     lines.append(f"<span style='color:#f28e2b'>⚠ {pos.label}: tepi crop meleset "
                                  f"s/d {e:.0f} px{why}</span>")
                 if any(abs(pos.scale - 1) > 2e-4 or abs(pos.angle) > 0.01 for pos, _ in bad):
-                    lines.append("Pilih <i>Koreksi skala & rotasi</i> supaya seluruh area pas.")
+                    lines.append("Pilih <i>Koreksi skala, rotasi & perspektif</i> supaya seluruh area pas.")
             else:
                 n_rs = sum(1 for ph in self.photos if ph.pos in p.warp)
                 lines.append(f"{n_rs} foto diresampling, {len(self.photos) - n_rs} foto crop murni.")
@@ -971,7 +861,7 @@ class MainWindow(QMainWindow):
         mx, my = (max(m[0] for m in jp), max(m[1] for m in jp)) if jp else (8, 8)
         for k in core.FORMATS:
             if k == "jpeg" and self._mode() == "resample":
-                self.fmt_desc[k].setText("Tidak tersedia saat <i>Koreksi skala & rotasi</i>.")
+                self.fmt_desc[k].setText("Tidak tersedia saat <i>Koreksi skala, rotasi & perspektif</i>.")
                 continue
             size = f"±{core.human(est[k])} ({core.human(est[k] / n)}/foto)" if est[k] else "menghitung…"
             if self.bench is None:
@@ -1072,7 +962,7 @@ class MainWindow(QMainWindow):
             elif pos.pid in p.warp:
                 T = p.warp[pos.pid]
                 c = np.array([[0, 0], [p.w, 0], [p.w, p.h], [0, p.h]], np.float64)
-                q = c @ T[:, :2].T + T[:, 2]
+                q = cv2.perspectiveTransform(c.reshape(-1, 1, 2), T).reshape(-1, 2)
                 poly = QPolygonF([QPointF(*pt) for pt in q])
         self.view.set_crop(poly)
 
@@ -1100,14 +990,14 @@ class MainWindow(QMainWindow):
             c = self._box_center()
             d0 = ref_pos.shift_at(c)
             d1 = pos.shift_at(c)
-            M = np.array([[1.0, 0, d1[0] - d0[0]], [0, 1.0, d1[1] - d0[1]]])
+            T = np.array([[1.0, 0, d1[0] - d0[0]], [0, 1.0, d1[1] - d0[1]], [0, 0, 1.0]])
         else:
-            M = core.compose(pos.M, ref_pos.inverse())  # reference photo -> this photo
+            T = pos.H3 @ np.linalg.inv(ref_pos.H3)  # reference photo -> this photo
         # display coords: x_full = s * x_disp
-        Md = M.copy()
-        Md[:, 2] /= s
-        warped = cv2.warpAffine(ref, Md, (cur.shape[1], cur.shape[0]), flags=cv2.INTER_LINEAR,
-                                borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        Sd = np.diag([s, s, 1.0])
+        Td = np.linalg.inv(Sd) @ T @ Sd
+        warped = cv2.warpPerspective(ref, Td, (cur.shape[1], cur.shape[0]), flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
         return cv2.merge([cur, cur, warped])
 
     # ------------------------------------------------------------- export

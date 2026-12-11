@@ -6,9 +6,12 @@ changed). The program:
 
 1. Reads a folder or a selection of photos and sorts them by EXIF capture time.
 2. Groups the photos by **camera position** (Position A, B, C, …) automatically.
-3. Detects the **experiment screen** (the important area) automatically.
-4. Crops every photo to the same size, with the experiment screen centred and aligned
-   across all positions. It crops as little as possible.
+3. Aligns every position on the **background** (test frame, foundation, signs). The
+   experiment panel is left out of the measurement, because it moves and tilts while
+   it is loaded.
+4. Crops every photo to the same size. The crop is centred on the area the panel
+   covers across all photos, so the panel stays fully in view however it moves. It
+   crops as little as possible.
 
 Nothing needs to be marked or dragged by hand. The original photos are never modified.
 
@@ -40,20 +43,23 @@ with an English translation.
      to Position A, the reference.
    - If a photo is in the wrong group: right-click it → *Pindahkan ke* (move to).
 3. The centre view shows two outlines, both set by the program:
-   - **Yellow box**: the experiment screen. It is detected automatically as the
-     bright, speckle-textured area.
+   - **Yellow box**: the area the panel covers in any photo. The panel is detected
+     automatically in every photo as the bright, speckle-textured area.
    - **Dashed green line**: the crop.
 
    To check the alignment, tick **Overlay vs referensi** (overlay vs reference).
-   Red is the reference photo and cyan is the selected photo. If the experiment
-   screen looks grey with no coloured fringes, the positions are aligned.
+   Red is the reference photo and cyan is the selected photo. If the background
+   (frame, foundation, signs) looks grey with no coloured fringes, the positions are
+   aligned. Coloured fringes on the panel are expected, because the panel itself moves.
 4. The right panel holds the settings:
    - **Crop saja** (crop only): original pixels, nothing is resampled. If the
      camera's zoom or rotation also changed, the program reports how far the crop
      edges are off.
-   - **Koreksi skala & rotasi** (scale & rotation correction): positions with a
-     different zoom or rotation are resampled (Lanczos) so the whole area lines up.
-   - The crop is **as large as possible** with the experiment screen centred. If a
+   - **Koreksi skala, rotasi & perspektif** (scale, rotation & perspective
+     correction): positions whose zoom, rotation or viewing direction changed are
+     resampled (Lanczos) so the background lines up across the whole photo. Use this
+     when the photos are used to measure the wall's movement.
+   - The crop is **as large as possible** with the yellow box centred. If a
      photo is not wide enough to centre it exactly, the crop is still made and the
      program reports the offset.
    - **Format output**: see the next section.
@@ -90,28 +96,44 @@ The first three formats are lossless. Figures are for 12 sample photos of 24 MP 
   - Cuts the original JPEG data without re-encoding.
   - A JPEG can only be cut along its compression blocks (16×8 px for this camera).
     The crop position is therefore rounded, which is the cause of the alignment error.
-  - Not available with scale & rotation correction.
+  - Not available with scale, rotation & perspective correction.
 - **JPEG high quality**
   - Re-encodes a new JPEG at quality 98, with the same chroma subsampling as the
     original. It is **not lossless**, but the difference is practically invisible.
   - Alignment is exact, the files are slightly smaller than the originals, and the
     full EXIF is kept.
-  - Works with scale & rotation correction.
+  - Works with scale, rotation & perspective correction.
 
-With **Koreksi skala & rotasi**, photos from the reference position are still
+With **Koreksi skala, rotasi & perspektif**, photos from the reference position are still
 identical to the originals. Photos from corrected positions are interpolated.
 
 ## How detection works (fast for hundreds of photos)
 
-- Every photo is decoded at 1/8 resolution. Each one is then compared with the
-  previous photo using phase correlation.
+- Only the background is measured. In every photo, the program finds the panel and
+  leaves out the panel, a margin of 3% of the photo width around it, and everything
+  above it (the loading beam moves with the panel).
+- Every photo is decoded at 1/8 resolution. Its background is then compared with the
+  previous photo's background using phase correlation.
 - Suspicious pairs are re-checked with SIFT feature matching at 1/4 resolution. A pair
   is suspicious if it has a long time gap, a measurable shift, or a weak correlation.
   This step also catches zoom and rotation changes.
-- Only one photo per group is measured against the first photo. Groups with the same
-  position are merged into one position.
-- The shift of each position is then refined using only the content of the experiment
-  screen.
+- Only one photo per group is measured against the first photo, at 1/2 resolution.
+  Groups with the same position are merged into one position.
+- The fit gives every area of the background equal weight. Without this, a corner
+  that is full of detail (such as a sign) would be aligned while the rest stays off.
+- Each position gets two transforms:
+  - shift + zoom + rotation, used for grouping and for *Crop saja*;
+  - a full perspective transform (homography), used when resampling. A camera that
+    was put back pointing in a slightly different direction makes the photo slightly
+    trapezoidal, which shift + zoom + rotation cannot undo.
+- The perspective fit uses only points the stiffer shift + zoom + rotation model
+  accepts. A free perspective fit tends to match one part of the background and
+  throw away another side.
+- Residual on the sample set, measured on the background of the exported photos
+  (full resolution): ≤0.8 px for Positions B and C, and ≤1.5 px for D. D's camera
+  moved about 50 px; without perspective correction, D was off by up to 3.5 px.
+- Objects at different distances from the camera shift by different amounts when
+  the camera moves (parallax), so the residual cannot reach exactly zero.
 - The thresholds are in the toolbar: **Toleransi geser** (shift tolerance) and
   **Jeda dicek** (gap that triggers a check). Click **Analisis ulang** (re-analyse)
   after changing them.

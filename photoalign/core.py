@@ -48,6 +48,12 @@ IMG_EXTS = {".jpg", ".jpeg", ".jpe", ".tif", ".tiff", ".png"}
 COARSE_FLAG = cv2.IMREAD_REDUCED_GRAYSCALE_8   # consecutive comparison (fast)
 FEAT_FLAG = cv2.IMREAD_REDUCED_GRAYSCALE_4     # feature matching
 FEAT_SCALE = 4
+FINE_FLAG = cv2.IMREAD_REDUCED_GRAYSCALE_2     # measuring each position (precise)
+FINE_SCALE = 2
+# The experiment panel moves and deforms during the test, so alignment uses only
+# the background. Excluded: the panel plus this margin (fraction of the photo width,
+# covers tilt), and everything above it within its columns (the loading beam).
+PANEL_PAD = 0.03
 VIEW_FLAG = cv2.IMREAD_REDUCED_COLOR_4         # display in the UI
 VIEW_SCALE = 4
 
@@ -71,6 +77,7 @@ class Photo:
     change_prev: float | None = None            # max displacement vs previous (px), if checked
     response_prev: float | None = None
     checked: bool = False                       # verified with feature matching
+    panel: tuple[int, int, int, int] | None = None  # experiment panel in this photo (full-res px)
     pos: int = 0
     thumb: np.ndarray | None = field(default=None, repr=False)
 
@@ -86,11 +93,9 @@ class Position:
     label: str = ""
     inliers: int = 0
     edited: bool = False
-    M_auto: np.ndarray | None = None  # whole-photo measurement; box alignment always starts from it
-
-    def __post_init__(self):
-        if self.M_auto is None:
-            self.M_auto = self.M.copy()
+    # Full camera change incl. perspective (3x3, reference -> this position), used when
+    # resampling. M (shift/scale/rotation) is kept for grouping and the plain crop.
+    Hm: np.ndarray | None = None
 
     @property
     def scale(self) -> float:
@@ -111,12 +116,20 @@ class Position:
     def inverse(self) -> np.ndarray:
         return cv2.invertAffineTransform(self.M)
 
-    def nudge(self, dx: float, dy: float):
-        self.M = self.M.copy()
-        self.M[0, 2] += dx
-        self.M[1, 2] += dy
-        self.edited = True
+    @property
+    def H3(self) -> np.ndarray:
+        """3x3 reference -> this position, with perspective when it was measured."""
+        if self.Hm is not None:
+            return self.Hm
+        return np.vstack([self.M, [0.0, 0.0, 1.0]])
 
+    def apply_full(self, pts) -> np.ndarray:
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2)
+        return cv2.perspectiveTransform(pts, self.H3).reshape(-1, 2)
+
+    def inverse_full(self, pts) -> np.ndarray:
+        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2)
+        return cv2.perspectiveTransform(pts, np.linalg.inv(self.H3)).reshape(-1, 2)
 
 IDENTITY = np.array([[1.0, 0, 0], [0, 1.0, 0]])
 
@@ -175,49 +188,182 @@ def _prep(img: np.ndarray) -> np.ndarray:
 _win: dict = {}
 
 
-def phase_shift(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
-    """(dx, dy, response): content at p in `a` is at p + (dx, dy) in `b`."""
+def phase_shift(a: np.ndarray, b: np.ndarray, mask: np.ndarray | None = None) -> tuple[float, float, float]:
+    """(dx, dy, response): content at p in `a` is at p + (dx, dy) in `b`.
+
+    `mask` (uint8, 255 = use) limits the comparison to the background; its edges
+    are feathered so they do not correlate with themselves.
+    """
     key = (a.shape[1], a.shape[0])
     if key not in _win:
         _win[key] = cv2.createHanningWindow(key, cv2.CV_32F)
-    (dx, dy), r = cv2.phaseCorrelate(_prep(a), _prep(b), _win[key])
+    fa, fb = _prep(a), _prep(b)
+    if mask is not None:
+        m = cv2.GaussianBlur(mask.astype(np.float32) / 255.0, (0, 0), 3)
+        fa, fb = fa * m, fb * m
+    (dx, dy), r = cv2.phaseCorrelate(fa, fb, _win[key])
     return float(dx), float(dy), float(r)
 
 
 _sift = None
 
 
-def features(img: np.ndarray):
+def features(img: np.ndarray, mask: np.ndarray | None = None):
+    """SIFT keypoints + descriptors, only where mask is set.
+
+    No keypoint cap: OpenCV keeps the N strongest *before* applying the mask, and
+    the speckle panel would take them all.
+    """
     global _sift
     if _sift is None:
-        _sift = cv2.SIFT_create(nfeatures=5000)
-    return _sift.detectAndCompute(img, None)
+        _sift = cv2.SIFT_create(nfeatures=0)
+    return _sift.detectAndCompute(img, mask)
+
+
+def bg_mask(shape, scale: float, panels, width: int) -> np.ndarray:
+    """uint8 mask (255 = background) for an image of `shape` at 1/scale resolution.
+
+    Each panel rect (full-res px) is excluded with a margin, together with
+    everything above it in its columns (the loading beam moves with the panel).
+    """
+    m = np.full(shape[:2], 255, np.uint8)
+    pad = PANEL_PAD * width
+    for r in panels:
+        if r is None:
+            continue
+        x0, y0, x1, y1 = r
+        m[: max(0, int((y1 + pad) / scale)), max(0, int((x0 - pad) / scale)): max(0, int((x1 + pad) / scale))] = 0
+    return m
+
+
+def _match(fa, fb, scale: float):
+    """Ratio-test matches as full-res point pairs (a -> b), or None."""
+    ka, da = fa
+    kb, db = fb
+    if da is None or db is None or len(ka) < 10 or len(kb) < 10:
+        return None
+    matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
+    good = [m for m, n in (x for x in matches if len(x) == 2) if m.distance < 0.75 * n.distance]
+    if len(good) < 12:
+        return None
+    pa = (np.float32([ka[m.queryIdx].pt for m in good]) + 0.5) * scale - 0.5
+    pb = (np.float32([kb[m.trainIdx].pt for m in good]) + 0.5) * scale - 0.5
+    return pa, pb
 
 
 def similarity(fa, fb, scale: float) -> tuple[np.ndarray | None, int]:
     """Similarity transform (full-res px) mapping image a -> image b."""
-    ka, da = fa
-    kb, db = fb
-    if da is None or db is None or len(ka) < 10 or len(kb) < 10:
-        return None, 0
-    matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
-    good = [m for m, n in (x for x in matches if len(x) == 2) if m.distance < 0.75 * n.distance]
-    if len(good) < 12:
-        return None, len(good)
-    pa = (np.float32([ka[m.queryIdx].pt for m in good]) + 0.5) * scale - 0.5
-    pb = (np.float32([kb[m.trainIdx].pt for m in good]) + 0.5) * scale - 0.5
+    M, _, n = measure(fa, fb, scale, perspective=False)
+    return M, n
+
+
+def measure(fa, fb, scale: float, perspective: bool = True):
+    """(M, Hm, inliers): similarity and, optionally, perspective transform a -> b.
+
+    Hm is None when perspective was not asked for or could not be trusted.
+    """
+    pm = _match(fa, fb, scale)
+    if pm is None:
+        return None, None, 0
+    pa, pb = pm
     M, inl = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC,
                                          ransacReprojThreshold=1.5 * scale,
                                          maxIters=5000, confidence=0.999)
     if M is None:
-        return None, 0
+        return None, None, 0
     n_in = int(inl.sum())
     if n_in < 12:
-        return None, n_in
-    # least-squares polish on inliers
+        return None, None, n_in
     sel = inl.ravel().astype(bool)
-    M2, _ = cv2.estimateAffinePartial2D(pa[sel], pb[sel], method=cv2.LMEDS)
-    return (M2 if M2 is not None else M), n_in
+    M = _balanced_similarity(pa[sel].astype(np.float64), pb[sel].astype(np.float64))
+    Hm = _homography(pa, pb, scale, M) if perspective else None
+    return M, Hm, n_in
+
+
+def _homography(pa, pb, scale: float, M: np.ndarray) -> np.ndarray | None:
+    """Perspective transform a -> b, balanced over the photo like the similarity.
+
+    Rejected (None) when there are too few points or it strays far from the
+    similarity, which would mean the points do not pin the perspective down.
+    """
+    # Pick the points with the (stiff) similarity model, with a loose threshold that
+    # still admits the perspective residual. A RANSAC homography is flexible enough
+    # to fit one part of the background and discard another side as "outliers".
+    _, inl = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC,
+                                         ransacReprojThreshold=3.0 * scale,
+                                         maxIters=10000, confidence=0.999)
+    if inl is None or inl.sum() < 30:
+        return None
+    sel = inl.ravel().astype(bool)
+    A, B = pa[sel].astype(np.float64), pb[sel].astype(np.float64)
+    Hm = _refine_homography(A, B, np.vstack([M, [0.0, 0.0, 1.0]]))
+    lo, hi = A.min(0), A.max(0)
+    corners = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]])
+    ph = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), Hm).reshape(-1, 2)
+    pm = corners @ M[:, :2].T + M[:, 2]
+    if np.max(np.hypot(*(ph - pm).T)) > 0.02 * max(hi - lo):
+        return None
+    return Hm
+
+
+def _cell_weights(pa: np.ndarray, grid: int = 4) -> np.ndarray:
+    lo, hi = pa.min(0), pa.max(0)
+    cell = np.floor((pa - lo) / np.maximum(hi - lo, 1e-6) * grid).clip(0, grid - 1).astype(int)
+    key = cell[:, 0] * grid + cell[:, 1]
+    counts = np.bincount(key, minlength=grid * grid)
+    return 1.0 / counts[key]
+
+
+def _refine_homography(pa: np.ndarray, pb: np.ndarray, H0: np.ndarray, iters: int = 15) -> np.ndarray:
+    """Gauss-Newton on the reprojection error, every photo area weighted equally."""
+    w = np.sqrt(_cell_weights(pa))
+    # normalise coordinates for a well-conditioned problem
+    ca, sa = pa.mean(0), pa.std() or 1.0
+    cb, sb = pb.mean(0), pb.std() or 1.0
+    Ta = np.array([[1 / sa, 0, -ca[0] / sa], [0, 1 / sa, -ca[1] / sa], [0, 0, 1]])
+    Tb = np.array([[1 / sb, 0, -cb[0] / sb], [0, 1 / sb, -cb[1] / sb], [0, 0, 1]])
+    a = (pa - ca) / sa
+    b = (pb - cb) / sb
+    Hn = Tb @ H0 @ np.linalg.inv(Ta)
+    h = (Hn / Hn[2, 2]).ravel()[:8]
+
+    def resid(h):
+        H = np.append(h, 1.0).reshape(3, 3)
+        q = np.c_[a, np.ones(len(a))] @ H.T
+        r = q[:, :2] / q[:, 2:3] - b
+        return (r * w[:, None]).ravel()
+
+    for _ in range(iters):
+        r = resid(h)
+        J = np.empty((len(r), 8))
+        for k in range(8):
+            d = np.zeros(8)
+            d[k] = 1e-7
+            J[:, k] = (resid(h + d) - r) / 1e-7
+        step = np.linalg.lstsq(J, -r, rcond=None)[0]
+        h = h + step
+        if np.max(np.abs(step)) < 1e-10:
+            break
+    Hn = np.append(h, 1.0).reshape(3, 3)
+    H = np.linalg.inv(Tb) @ Hn @ Ta
+    return H / H[2, 2]
+
+
+def _balanced_similarity(pa: np.ndarray, pb: np.ndarray, grid: int = 4) -> np.ndarray:
+    """Least-squares similarity where every area of the photo counts equally.
+
+    Background detail is uneven (e.g. a sign full of features in one corner);
+    an unweighted fit would align that corner and leave the rest off. Matches
+    are binned in a grid x grid layout and each occupied cell gets equal weight.
+    """
+    w = np.sqrt(_cell_weights(pa, grid))
+    n = len(pa)
+    X = np.zeros((2 * n, 4))
+    X[0::2] = np.c_[pa[:, 0], -pa[:, 1], np.ones(n), np.zeros(n)]
+    X[1::2] = np.c_[pa[:, 1], pa[:, 0], np.zeros(n), np.ones(n)]
+    ww = np.repeat(w, 2)
+    a, b, tx, ty = np.linalg.lstsq(X * ww[:, None], pb.ravel() * ww, rcond=None)[0]
+    return np.array([[a, -b, tx], [b, a, ty]])
 
 
 def compose(A: np.ndarray, B: np.ndarray) -> np.ndarray:
@@ -252,6 +398,9 @@ class AnalysisSettings:
 
 def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=lambda: False):
     """Detect position changes and group photos into positions.
+
+    Only the background is compared: the experiment panel (found in every photo)
+    moves and deforms during the test and is masked out.
 
     1. Fast pass: every photo decoded at 1/8, phase-correlated with the previous one.
     2. Suspicious pairs (long pause, visible shift, weak correlation) are
@@ -288,19 +437,25 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
     for i in range(1, n):
         photos[i].gap_s = (photos[i].time - photos[i - 1].time).total_seconds()
 
-    # 1) coarse pass
+    # 1) coarse pass: find the panel in every photo, compare backgrounds of neighbours
     prev = None
     with ThreadPoolExecutor(WORKERS) as ex:
         for i, img in enumerate(ex.map(lambda p: imread(p.path, COARSE_FLAG), photos)):
             s = W / img.shape[1]
             photos[i].thumb = _tiny(img)
+            photos[i].panel = panel_rect(img, s)
             if prev is not None:
-                dx, dy, r = phase_shift(prev, img)
+                mask = bg_mask(img.shape, s, (photos[i - 1].panel, photos[i].panel), W)
+                dx, dy, r = phase_shift(prev, img, mask)
                 photos[i].shift_prev = (dx * s, dy * s)
                 photos[i].response_prev = r
             prev = img
-            report(0.02 + 0.68 * (i + 1) / n, f"Membandingkan foto {i + 1}/{n}")
+            report(0.02 + 0.63 * (i + 1) / n, f"Membandingkan foto {i + 1}/{n}")
     del prev
+    no_panel = [p for p in photos if p.panel is None]
+    if no_panel:
+        warnings.append(f"Layar eksperimen tidak terdeteksi di {len(no_panel)} foto "
+                        f"(mis. {no_panel[0].name}); foto itu diselaraskan memakai seluruh isinya.")
 
     # 2) verify suspicious pairs with features
     gap_s = st.gap_min * 60
@@ -312,7 +467,8 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
 
     def feat(i):
         if i not in feat_cache:
-            feat_cache[i] = features(imread(photos[i].path, FEAT_FLAG))
+            img = imread(photos[i].path, FEAT_FLAG)
+            feat_cache[i] = features(img, bg_mask(img.shape, W / img.shape[1], (photos[i].panel,), W))
         return feat_cache[i]
 
     changes = set()
@@ -329,23 +485,25 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
                 changes.add(i)
         for j in [j for j in feat_cache if j < i - 1]:
             del feat_cache[j]
-        report(0.70 + 0.15 * (k + 1) / max(1, len(suspects)), f"Memeriksa perubahan {k + 1}/{len(suspects)}")
+        report(0.65 + 0.15 * (k + 1) / max(1, len(suspects)), f"Memeriksa perubahan {k + 1}/{len(suspects)}")
 
     # 3) transform of each run vs. the first photo, then merge runs
+    #    (at 1/2 resolution, background only, for precision)
     starts = [0] + sorted(changes)
-    ref_feat = feat_cache.get(0) or features(imread(photos[0].path, FEAT_FLAG))
-    run_M, run_inl = [], []
+    feat_cache.clear()
+    ref_feat = fine_features(photos[0])
+    run_M, run_H, run_inl = [], [], []
     for k, s in enumerate(starts):
         if k == 0:
-            run_M.append(IDENTITY.copy()); run_inl.append(0)
+            run_M.append(IDENTITY.copy()); run_H.append(np.eye(3)); run_inl.append(0)
         else:
-            M, n_in = similarity(ref_feat, feat(s), FEAT_SCALE)
+            M, Hm, n_in = measure(ref_feat, fine_features(photos[s]), FINE_SCALE)
             if M is None:
                 warnings.append(f"Tidak bisa mencocokkan {photos[s].name} dengan foto pertama; "
                                 "posisinya dianggap sama, cek & koreksi manual.")
                 M = IDENTITY.copy()
-            run_M.append(M); run_inl.append(n_in)
-        report(0.85 + 0.15 * (k + 1) / len(starts), f"Menyelaraskan posisi {k + 1}/{len(starts)}")
+            run_M.append(M); run_H.append(Hm); run_inl.append(n_in)
+        report(0.80 + 0.20 * (k + 1) / len(starts), f"Menyelaraskan posisi {k + 1}/{len(starts)}")
 
     clusters: list[list[int]] = []
     for k, M in enumerate(run_M):
@@ -360,7 +518,9 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
     positions = []
     for pid, c in enumerate(clusters):
         M = IDENTITY.copy() if pid == 0 else np.mean([run_M[k] for k in c], axis=0)
-        positions.append(Position(pid=pid, M=M, inliers=max(run_inl[k] for k in c)))
+        hs = [run_H[k] / run_H[k][2, 2] for k in c if run_H[k] is not None]
+        Hm = np.eye(3) if pid == 0 else (np.mean(hs, axis=0) if hs else None)
+        positions.append(Position(pid=pid, M=M, inliers=max(run_inl[k] for k in c), Hm=Hm))
         for k in c:
             for i in range(bounds[k], bounds[k + 1]):
                 photos[i].pos = pid
@@ -374,12 +534,17 @@ def relabel(positions: list[Position]):
 
 
 def detect_panel(photo: Photo) -> tuple[int, int, int, int] | None:
+    img = imread(photo.path, COARSE_FLAG)
+    return panel_rect(img, photo.width / img.shape[1])
+
+
+def panel_rect(img: np.ndarray, s: float) -> tuple[int, int, int, int] | None:
     """Find the bright, finely textured experiment panel (e.g. speckle pattern).
 
-    Returns its bounding box in full-res image coordinates, or None.
+    `img` is a reduced greyscale photo, `s` its downscale factor. Returns the
+    panel's bounding box in full-res image coordinates, or None.
     """
-    img = imread(photo.path, COARSE_FLAG).astype(np.float32)
-    s = photo.width / img.shape[1]
+    img = img.astype(np.float32)
     hp = img - cv2.GaussianBlur(img, (0, 0), 3)
     energy = np.sqrt(cv2.GaussianBlur(hp * hp, (0, 0), 6))
     mean = cv2.GaussianBlur(img, (0, 0), 6)
@@ -416,98 +581,43 @@ def detect_panel(photo: Photo) -> tuple[int, int, int, int] | None:
     return int(x0 * s), int(y0 * s), int(x1 * s), int(y1 * s)
 
 
-_feat_cache: dict = {}
-_feat_lock = __import__("threading").Lock()
-
-
-def photo_features(photo: Photo):
-    """SIFT keypoints (full-res coordinates) and descriptors of a photo, cached."""
-    with _feat_lock:
-        if photo.path in _feat_cache:
-            return _feat_cache[photo.path]
-    img = imread(photo.path, FEAT_FLAG)
-    s = photo.width / img.shape[1]
-    kp, desc = features(img)
-    pts = (np.float32([k.pt for k in kp]) + 0.5) * s - 0.5 if kp else np.zeros((0, 2), np.float32)
-    with _feat_lock:
-        _feat_cache[photo.path] = (pts, desc, s)
-        while len(_feat_cache) > 64:
-            _feat_cache.pop(next(iter(_feat_cache)))
-    return pts, desc, s
-
-
-def _inside(pts, rect):
-    x0, y0, x1, y1 = rect
-    return (pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
-
-
-def _bbox(pts):
-    return pts[:, 0].min(), pts[:, 1].min(), pts[:, 0].max(), pts[:, 1].max()
-
-
-def align_in_box(ref: Photo, ref_M: np.ndarray, photo: Photo, base_M: np.ndarray, box):
-    """Refine the *shift* of a position using only what is inside the important box.
-
-    Scale and rotation stay as measured on the whole photo (base_M): a small box
-    holds too little detail to measure them reliably. Each feature match inside
-    the box votes for a shift; the consensus is applied. Returns
-    (M, n_agreeing_matches) or (None, n) when the box content is not reliable.
-    """
-    x0, y0, x1, y1 = box
-    corners = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], np.float64)
-    pa, da, s = photo_features(ref)
-    pb, db, _ = photo_features(photo)
-    if da is None or db is None:
-        return None, 0
-    ra = _bbox(corners @ ref_M[:, :2].T + ref_M[:, 2])
-    rb = _bbox(corners @ base_M[:, :2].T + base_M[:, 2])
-    pad = 0.02 * max(photo.width, photo.height) + 40   # largest correction we accept
-    rb = (rb[0] - pad, rb[1] - pad, rb[2] + pad, rb[3] + pad)
-    ia, ib = _inside(pa, ra), _inside(pb, rb)
-    if ia.sum() < 15 or ib.sum() < 15:
-        return None, 0
-    pa, da, pb, db = pa[ia], da[ia], pb[ib], db[ib]
-    matches = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
-    good = [m for m, n in (x for x in matches if len(x) == 2) if m.distance < 0.75 * n.distance]
-    if len(good) < 15:
-        return None, len(good)
-    A = np.float64([pa[m.queryIdx] for m in good])
-    B = np.float64([pb[m.trainIdx] for m in good])
-    # where base_M predicts each reference feature to be in this photo
-    A_ref = A @ cv2.invertAffineTransform(ref_M)[:, :2].T + cv2.invertAffineTransform(ref_M)[:, 2]
-    pred = A_ref @ base_M[:, :2].T + base_M[:, 2]
-    r = B - pred
-    tol = 2.0 * s
-    # consensus: the shift most matches agree on (histogram-free mode search)
-    best_cnt, best_c = 0, None
-    for c in r[:: max(1, len(r) // 300)]:
-        cnt = int((np.hypot(*(r - c).T) < tol).sum())
-        if cnt > best_cnt:
-            best_cnt, best_c = cnt, c
-    sel = np.hypot(*(r - best_c).T) < tol
-    if sel.sum() < 15 or sel.sum() < 0.3 * len(r):
-        return None, int(sel.sum())
-    delta = r[sel].mean(axis=0)
-    if np.hypot(*delta) > pad:
-        return None, int(sel.sum())
-    M = base_M.copy()
-    M[:, 2] += delta
-    return M, int(sel.sum())
-
-
-def box_disp(M1: np.ndarray, M2: np.ndarray, box) -> float:
-    """Largest difference between two transforms over the box corners/centre."""
-    x0, y0, x1, y1 = box
-    pts = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1], [(x0 + x1) / 2, (y0 + y1) / 2]], np.float64)
-    a = pts @ M1[:, :2].T + M1[:, 2]
-    b = pts @ M2[:, :2].T + M2[:, 2]
-    return float(np.max(np.hypot(*(a - b).T)))
+def fine_features(photo: Photo):
+    """Background SIFT features at 1/2 resolution (panel masked out)."""
+    img = imread(photo.path, FINE_FLAG)
+    panel = photo.panel if photo.panel is not None else panel_rect(
+        cv2.resize(img, (img.shape[1] // 4, img.shape[0] // 4), interpolation=cv2.INTER_AREA),
+        photo.width / (img.shape[1] // 4))
+    return features(img, bg_mask(img.shape, photo.width / img.shape[1], (panel,), photo.width))
 
 
 def align_photo(ref: Photo, photo: Photo) -> np.ndarray | None:
-    M, _ = similarity(features(imread(ref.path, FEAT_FLAG)),
-                      features(imread(photo.path, FEAT_FLAG)), FEAT_SCALE)
+    M, _ = similarity(fine_features(ref), fine_features(photo), FINE_SCALE)
     return M
+
+
+def panel_area(photos: list[Photo], positions: list[Position], W: int, H: int):
+    """Everything the panel covers in any photo, in reference-frame coordinates.
+
+    The crop is centred on this, so the panel stays fully in view however it
+    moves or tilts during the test. Returns None if no panel was found.
+    """
+    pos = {p.pid: p for p in positions}
+    pts = []
+    for ph in photos:
+        if ph.panel is None or ph.pos not in pos:
+            continue
+        x0, y0, x1, y1 = ph.panel
+        c = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], np.float64)
+        pts.append(pos[ph.pos].inverse_full(c))
+    if not pts:
+        return None
+    pts = np.vstack(pts)
+    ox0, oy0, ox1, oy1 = overlap_box(positions, W, H)
+    x0, y0 = max(pts[:, 0].min(), ox0), max(pts[:, 1].min(), oy0)
+    x1, y1 = min(pts[:, 0].max(), ox1), min(pts[:, 1].max(), oy1)
+    if x1 - x0 < 50 or y1 - y0 < 50:
+        return None
+    return (float(x0), float(y0), float(x1), float(y1))
 
 
 # --------------------------------------------------------------------------
@@ -520,7 +630,7 @@ class CropPlan:
     h: int
     ref_origin: tuple[float, float]             # top-left of the crop in reference coords
     origins: dict[int, tuple[int, int]]         # pid -> integer crop origin (crop-only positions)
-    warp: dict[int, np.ndarray]                 # pid -> 2x3 map output px -> source px (resampled positions)
+    warp: dict[int, np.ndarray]                 # pid -> 3x3 map output px -> source px (resampled positions)
     edge_err: dict[int, float]                  # pid -> worst misalignment inside the crop (px)
     margins: tuple[int, int, int, int]
     margin_ok: bool
@@ -552,8 +662,7 @@ def overlap_box(positions: list[Position], W: int, H: int):
     """Axis-aligned region (reference coords) that every position actually sees."""
     x0, y0, x1, y1 = -1e18, -1e18, 1e18, 1e18
     for p in positions:
-        corners = cv2.transform(np.array([[[0, 0], [W, 0], [0, H], [W, H]]], np.float64),
-                                p.inverse())[0]
+        corners = p.inverse_full([[0, 0], [W, 0], [0, H], [W, H]])
         xs, ys = sorted(corners[:, 0]), sorted(corners[:, 1])
         x0, x1 = max(x0, xs[1]), min(x1, xs[2])
         y0, y1 = max(y0, ys[1]), min(y1, ys[2])
@@ -578,7 +687,7 @@ def _edge_error(p: Position, ref_rect, origin) -> float:
     """Worst gap between where content really is and where a plain crop puts it."""
     rx, ry, w, h = ref_rect
     us = np.array([[0, 0], [w, 0], [0, h], [w, h], [w / 2, h / 2]], np.float64)
-    true = p.apply(us + [rx, ry])
+    true = p.apply_full(us + [rx, ry])
     got = us + origin
     return float(np.max(np.hypot(*(true - got).T)))
 
@@ -601,7 +710,7 @@ def plan_crop(positions: list[Position], W: int, H: int, box, margin: int,
         def fits_rect(x0, y0, x1, y1):
             rect = np.array([[x0, y0], [x1, y0], [x0, y1], [x1, y1]], np.float64)
             for p in positions:
-                q = p.apply(rect)
+                q = p.apply_full(rect)
                 if q[:, 0].min() < 0 or q[:, 1].min() < 0 or q[:, 0].max() > W or q[:, 1].max() > H:
                     return False
             return True
@@ -637,12 +746,14 @@ def plan_crop(positions: list[Position], W: int, H: int, box, margin: int,
         rx, ry = x0, y0
         # snap the reference crop to whole pixels so the reference stays a pure crop
         rx, ry = math.floor(rx + 0.5), math.floor(ry + 0.5)
-        rx = min(max(rx, 0), W - w) if _is_int_shift(pos0.M) else rx
-        ry = min(max(ry, 0), H - h) if _is_int_shift(pos0.M) else ry
+        ref_plain = _is_int_shift(pos0.H3[:2]) and np.allclose(pos0.H3[2], [0, 0, 1])
+        rx = min(max(rx, 0), W - w) if ref_plain else rx
+        ry = min(max(ry, 0), H - h) if ref_plain else ry
         origins, warp, err = {}, {}, {}
         for p in positions:
-            T = compose(p.M, np.array([[1.0, 0, rx], [0, 1.0, ry]]))  # output px -> source px
-            if _is_int_shift(T):
+            T = p.H3 @ np.array([[1.0, 0, rx], [0, 1.0, ry], [0, 0, 1]])  # output px -> source px
+            T = T / T[2, 2]
+            if np.allclose(T[2], [0, 0, 1], atol=1e-12) and _is_int_shift(T[:2]):
                 ox, oy = int(round(T[0, 2])), int(round(T[1, 2]))
                 if 0 <= ox <= W - w and 0 <= oy <= H - h:
                     origins[p.pid] = (ox, oy)
@@ -921,6 +1032,9 @@ def _tiff_tags(im) -> dict:
 
 
 def _warp(arr: np.ndarray, T: np.ndarray, w: int, h: int) -> np.ndarray:
+    if T.shape == (3, 3):
+        return cv2.warpPerspective(arr, T, (w, h), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+                                   borderMode=cv2.BORDER_REFLECT)
     return cv2.warpAffine(arr, T, (w, h), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
                           borderMode=cv2.BORDER_REFLECT)
 
@@ -998,7 +1112,7 @@ def write_log(path: Path, photos: list[Photo], positions: list[Position], plan: 
     with open(path, "w", newline="", encoding="utf-8") as f:
         wr = csv.writer(f)
         wr.writerow(["file", "time", "position", "method", "crop_x", "crop_y", "crop_w", "crop_h",
-                     "scale", "rotation_deg", "M_ref_to_photo", "edge_error_px", "format"])
+                     "scale", "rotation_deg", "M_ref_to_photo", "H_ref_to_photo", "edge_error_px", "format"])
         for ph in photos:
             p = pos[ph.pos]
             if ph.pos in plan.origins:
@@ -1010,4 +1124,5 @@ def write_log(path: Path, photos: list[Photo], positions: list[Position], plan: 
             wr.writerow([ph.name, ph.time.isoformat(sep=" "), p.label, method, x, y, plan.w, plan.h,
                          f"{p.scale:.6f}", f"{p.angle:.5f}",
                          " ".join(f"{v:.6f}" for v in p.M.ravel()),
+                         " ".join(f"{v:.9g}" for v in p.H3.ravel()),
                          f"{plan.edge_err.get(ph.pos, 0):.1f}", fmt])
