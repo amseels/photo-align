@@ -54,12 +54,15 @@ For a step-by-step explanation of the method, see [METHOD.md](METHOD.md).
    - **Crop only**: original pixels, nothing is resampled. If the
      camera's zoom or rotation also changed, the program reports how far the crop
      edges are off.
-   - **Correct scale, rotation & perspective**: positions whose zoom, rotation or viewing direction changed are
-     resampled (Lanczos) so the background lines up across the whole photo. Use this
-     when the photos are used to measure the wall's movement.
+   - **Correct scale, rotation & perspective**: positions whose zoom, rotation,
+     viewing direction or lens distortion changed are resampled (Lanczos), so the
+     background lines up across the whole photo. Use this when the photos are used to
+     measure the wall's movement.
    - The crop is **as large as possible** with the yellow box centred. If a
      photo is not wide enough to centre it exactly, the crop is still made and the
      program reports the offset.
+   - **Camera change check**: the fake strain a DIC would see on the panel at each
+     camera change, after correction. See [Camera change check](#camera-change-check).
    - **Output format**: see the next section.
 5. Click **✂ Crop all photos**.
    - A progress bar appears below the button. It shows the photos saved so far, the
@@ -67,6 +70,38 @@ For a step-by-step explanation of the method, see [METHOD.md](METHOD.md).
    - Output files keep the original names and go to the output folder. The default is
      `aligned/` inside the photo folder.
    - A `crop_log.csv` file records the crop origin and transform of every photo.
+   - A `camera_change_check.csv` file holds the camera change check.
+
+## Camera change check
+
+When the photos are used for DIC, a camera change that is not fully corrected turns
+into **fake strain** on the panel. A leftover zoom difference of 0.1% looks like 0.1%
+strain all over the panel, and a leftover lens bend looks like a "bowl" pattern.
+
+After analysis, the program runs a small DIC of its own on the panel at every camera
+change: the last photo before the change against the first photo after it, with the
+correction applied. The right panel lists, for each change, the largest fake strain
+and the average over the panel, plus a line for two photos taken seconds apart, which
+shows the noise level of the check.
+
+On the sample set (with *Correct scale, rotation & perspective*):
+
+| Camera change | Largest | Average |
+|---|---|---|
+| No camera change (noise level) | 0.02% | |
+| A → B | 0.05% | −0.00% |
+| B → C | 0.11% | +0.05% |
+| C → D | 0.22% | +0.10% |
+
+Notes:
+
+- The check also includes any **real** change of the wall during the pause, for
+  example creep while the load was held. A large value means "look at this change
+  closely in the DIC software", not "the correction failed".
+- The check is a rough, independent estimate. The DIC software's own result is the
+  one that counts.
+- In *Crop only* mode the check still describes the corrected photos, so the program
+  says so; the crop-only output has more fake strain.
 
 ## Output formats
 
@@ -119,17 +154,21 @@ identical to the originals. Photos from corrected positions are interpolated.
   Groups with the same position are merged into one position.
 - The fit gives every area of the background equal weight. Without this, a corner
   that is full of detail (such as a sign) would be aligned while the rest stays off.
-- Each position gets two transforms:
+- Each position gets these transforms:
   - shift + zoom + rotation, used for grouping and for *Crop only*;
   - a full perspective transform (homography), used when resampling. A camera that
     was put back pointing in a slightly different direction makes the photo slightly
-    trapezoidal, which shift + zoom + rotation cannot undo.
+    trapezoidal, which shift + zoom + rotation cannot undo;
+  - a lens distortion change, used when resampling. A zoom lens put back at a
+    slightly different zoom also bends the photo slightly differently towards the
+    corners. This is fitted as one extra number, together with the perspective.
 - The perspective fit uses only points the stiffer shift + zoom + rotation model
   accepts. A free perspective fit tends to match one part of the background and
   throw away another side.
 - Residual on the sample set, measured on the background of the exported photos
-  (full resolution): ≤0.8 px for Positions B and C, and ≤1.5 px for D. D's camera
-  moved up to 83 px at the photo corners; without perspective correction, D was off by up to 3.5 px.
+  (full resolution): ≤0.5 px for Position B, ≤0.7 px for C and ≤1.4 px for D. D's
+  camera moved up to 83 px at the photo corners; without perspective correction, D
+  was off by up to 3.5 px.
 - Objects at different distances from the camera shift by different amounts when
   the camera moves (parallax), so the residual cannot reach exactly zero.
 - The thresholds are in the toolbar: **Shift tolerance** and **Check gaps ≥** (the

@@ -13,4 +13,4 @@ fi
 python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt pyinstaller==6.22.3
 .venv/bin/pyinstaller --noconfirm --clean PhotoAlign.spec
-echo "Selesai: dist/PhotoAlign"
+echo "Done: dist/PhotoAlign"

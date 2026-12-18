@@ -273,6 +273,8 @@ class MainWindow(QMainWindow):
         self.hq_ratio: float | None = None
         self.bench: dict | None = None   # {fmt: (seconds, bytes)} for one real photo
         self._bench_gen = 0
+        self.checks: list | None = None   # core.ChangeCheck per camera change
+        self._check_gen = 0
         self.view_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
         self.current: Photo | None = None
         self.in_dirs: set[Path] = set()
@@ -386,6 +388,19 @@ class MainWindow(QMainWindow):
         self.lbl_plan.setTextFormat(Qt.RichText)
         f.addRow(self.lbl_plan)
         rl.addWidget(gb)
+
+        gb_chk = QGroupBox("Camera change check")
+        vc = QVBoxLayout(gb_chk)
+        self.lbl_check = QLabel("—")
+        self.lbl_check.setWordWrap(True)
+        self.lbl_check.setTextFormat(Qt.RichText)
+        self.lbl_check.setToolTip(
+            "A quick built-in DIC on the panel, between the last photo before and the first photo after each "
+            "camera change, after correction.\nIt shows the fake strain the correction leaves at that change. "
+            "Any real change of the wall during the pause is included, so these are upper bounds.\n"
+            "The 'no camera change' line is the noise level of this check.")
+        vc.addWidget(self.lbl_check)
+        rl.addWidget(gb_chk)
 
         gb2 = QGroupBox("Output format")
         v2 = QVBoxLayout(gb2)
@@ -590,6 +605,7 @@ class MainWindow(QMainWindow):
             self._fill_tree()
             self._update_plan()
             self._measure_formats()
+            self._run_checks()
             n_pos = len(positions)
             self.statusBar().showMessage(
                 f"{len(photos)} photos, {n_pos} camera positions — done in {time.time() - t0:.0f} s.")
@@ -632,6 +648,56 @@ class MainWindow(QMainWindow):
         self._bench_task = t  # keep a reference so the signals survive
         t.signals.done.connect(done)
         self.pool.start(t)
+
+    def _run_checks(self):
+        """Estimate the fake strain left at every camera change (in the background)."""
+        self._check_gen += 1
+        gen = self._check_gen
+        self.checks = None
+        self._show_checks()
+        if not self.photos or len(self.positions) < 2:
+            return
+        photos, positions = list(self.photos), list(self.positions)
+
+        def fn(progress, cancelled):
+            return core.check_changes(photos, positions, cancelled=lambda: gen != self._check_gen or cancelled())
+
+        def done(r):
+            if gen == self._check_gen:
+                self.checks = r
+                self._show_checks()
+
+        t = Task(fn)
+        t.setAutoDelete(False)
+        self._check_task = t  # keep a reference so the signals survive
+        t.signals.done.connect(done)
+        self.pool.start(t)
+
+    def _show_checks(self):
+        if not self.photos:
+            self.lbl_check.setText("—")
+            return
+        if len(self.positions) < 2:
+            self.lbl_check.setText("No camera changes found.")
+            return
+        if self.checks is None:
+            self.lbl_check.setText("Measuring…")
+            return
+        lines = ["Fake strain a DIC would see at each camera change, after correction (up to):"]
+        for c in self.checks:
+            if c.control:
+                continue
+            lines.append(f"&nbsp;&nbsp;{c.from_label[-1]} → {c.to_label[-1]} ({Path(c.after).stem}): "
+                         f"<b>{c.worst * 100:.2f} %</b> (average {c.uniform * 100:+.2f} %)")
+        ctrl = next((c for c in self.checks if c.control), None)
+        if ctrl:
+            lines.append(f"<span style='color:gray'>&nbsp;&nbsp;No camera change ({Path(ctrl.after).stem}): "
+                         f"{ctrl.worst * 100:.2f} % — noise level of this check</span>")
+        lines.append("<span style='color:gray'>Includes any real change of the wall during the pause.")
+        if self._mode() == "crop":
+            lines[-1] += " Values are for <i>Correct scale, rotation &amp; perspective</i>; <i>Crop only</i> leaves more."
+        lines[-1] += "</span>"
+        self.lbl_check.setText("<br>".join(lines))
 
     # --------------------------------------------------------------- tree
     def _fill_tree(self):
@@ -765,6 +831,7 @@ class MainWindow(QMainWindow):
         self._reset_box(update=False)
         self._fill_tree()
         self._update_plan()
+        self._run_checks()
 
     # --------------------------------------------------------------- box
     def _box_center(self):
@@ -795,6 +862,7 @@ class MainWindow(QMainWindow):
             self.fmt_buttons["tiff"].setChecked(True)
         self._update_plan()
         self._measure_formats()
+        self._show_checks()
 
     # -------------------------------------------------------------- plan
     def _update_plan(self):
@@ -960,9 +1028,10 @@ class MainWindow(QMainWindow):
                 poly = QPolygonF([QPointF(x, y), QPointF(x + p.w, y), QPointF(x + p.w, y + p.h),
                                   QPointF(x, y + p.h)])
             elif pos.pid in p.warp:
-                T = p.warp[pos.pid]
-                c = np.array([[0, 0], [p.w, 0], [p.w, p.h], [0, p.h]], np.float64)
-                q = cv2.perspectiveTransform(c.reshape(-1, 1, 2), T).reshape(-1, 2)
+                t = np.linspace(0, 1, 33)[:-1]
+                edge = np.concatenate([np.c_[t * p.w, 0 * t], np.c_[p.w + 0 * t, t * p.h],
+                                       np.c_[(1 - t) * p.w, p.h + 0 * t], np.c_[0 * t, (1 - t) * p.h]])
+                q = core.warp_points(p.warp[pos.pid], edge)
                 poly = QPolygonF([QPointF(*pt) for pt in q])
         self.view.set_crop(poly)
 
@@ -991,6 +1060,15 @@ class MainWindow(QMainWindow):
             d0 = ref_pos.shift_at(c)
             d1 = pos.shift_at(c)
             T = np.array([[1.0, 0, d1[0] - d0[0]], [0, 1.0, d1[1] - d0[1]], [0, 0, 1.0]])
+        elif pos.lens_px or ref_pos.lens_px:
+            # per-pixel: where each pixel of this photo is in the reference photo
+            hh, ww = cur.shape
+            gx, gy = np.meshgrid((np.arange(ww) + 0.5) * s - 0.5, (np.arange(hh) + 0.5) * s - 0.5)
+            src = ref_pos.apply_full(pos.inverse_full(np.c_[gx.ravel(), gy.ravel()]))
+            mx = ((src[:, 0] + 0.5) / s - 0.5).reshape(hh, ww).astype(np.float32)
+            my = ((src[:, 1] + 0.5) / s - 0.5).reshape(hh, ww).astype(np.float32)
+            warped = cv2.remap(ref, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            return cv2.merge([cur, cur, warped])
         else:
             T = pos.H3 @ np.linalg.inv(ref_pos.H3)  # reference photo -> this photo
         # display coords: x_full = s * x_disp
@@ -1044,6 +1122,7 @@ class MainWindow(QMainWindow):
             names[n] = ph
 
         plan, photos, positions = self.plan, list(self.photos), list(self.positions)
+        checks = list(self.checks or [])
         jt = core.find_jpegtran() if fmt == "jpeg" else None
 
         def fn(progress, cancelled):
@@ -1067,6 +1146,8 @@ class MainWindow(QMainWindow):
                     progress(done_n / len(photos),
                              f"Saving {done_n}/{len(photos)} — about {eta / 60:.1f} min left")
             core.write_log(out / "crop_log.csv", photos, positions, plan, fmt)
+            if checks:
+                core.write_checks(out / "camera_change_check.csv", checks)
             if cancelled():
                 raise core.Cancelled()
             return errors, time.time() - t0
@@ -1075,6 +1156,8 @@ class MainWindow(QMainWindow):
             errors, dt = res
             msg = f"Done: {len(photos) - len(errors)} photos saved to\n{out}\nin {dt / 60:.1f} min."
             msg += "\n\nThe crop details of every photo are in crop_log.csv."
+            if checks:
+                msg += "\nThe camera change check is in camera_change_check.csv."
             if errors:
                 msg += f"\n\n{len(errors)} failed:\n" + "\n".join(errors[:10])
                 QMessageBox.warning(self, "Done with errors", msg)

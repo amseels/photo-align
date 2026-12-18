@@ -96,6 +96,10 @@ class Position:
     # Full camera change incl. perspective (3x3, reference -> this position), used when
     # resampling. M (shift/scale/rotation) is kept for grouping and the plain crop.
     Hm: np.ndarray | None = None
+    # Change in lens distortion vs. the reference (radial, about the image centre):
+    # (cx, cy, R, k) with q' = q + k * R * r * |r|^2, r = (q - c) / R. k * R is the
+    # extra displacement at the image corner, in px. None = no lens term.
+    dist: tuple[float, float, float, float] | None = None
 
     @property
     def scale(self) -> float:
@@ -123,13 +127,40 @@ class Position:
             return self.Hm
         return np.vstack([self.M, [0.0, 0.0, 1.0]])
 
+    @property
+    def lens_px(self) -> float:
+        """Extra lens displacement at the image corner (px); 0 if none."""
+        return 0.0 if self.dist is None else self.dist[2] * self.dist[3]
+
     def apply_full(self, pts) -> np.ndarray:
+        """Reference-frame points -> where they are in this position's photo."""
         pts = np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2)
-        return cv2.perspectiveTransform(pts, self.H3).reshape(-1, 2)
+        return radial(cv2.perspectiveTransform(pts, self.H3).reshape(-1, 2), self.dist)
 
     def inverse_full(self, pts) -> np.ndarray:
-        pts = np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2)
-        return cv2.perspectiveTransform(pts, np.linalg.inv(self.H3)).reshape(-1, 2)
+        """Points in this position's photo -> reference frame."""
+        q = radial_inverse(np.asarray(pts, dtype=np.float64).reshape(-1, 2), self.dist)
+        return cv2.perspectiveTransform(q.reshape(-1, 1, 2), np.linalg.inv(self.H3)).reshape(-1, 2)
+
+
+def radial(q: np.ndarray, dist) -> np.ndarray:
+    """Apply the radial lens term (see Position.dist) to points q (N x 2)."""
+    if dist is None or dist[3] == 0:
+        return q
+    cx, cy, R, k = dist
+    r = (q - (cx, cy)) / R
+    return q + k * R * r * (r * r).sum(1, keepdims=True)
+
+
+def radial_inverse(q: np.ndarray, dist, iters: int = 6) -> np.ndarray:
+    if dist is None or dist[3] == 0:
+        return q
+    cx, cy, R, k = dist
+    p = q.copy()
+    for _ in range(iters):  # fixed point: the term is tiny, converges fast
+        r = (p - (cx, cy)) / R
+        p = q - k * R * r * (r * r).sum(1, keepdims=True)
+    return p
 
 IDENTITY = np.array([[1.0, 0, 0], [0, 1.0, 0]])
 
@@ -253,38 +284,49 @@ def _match(fa, fb, scale: float):
 
 def similarity(fa, fb, scale: float) -> tuple[np.ndarray | None, int]:
     """Similarity transform (full-res px) mapping image a -> image b."""
-    M, _, n = measure(fa, fb, scale, perspective=False)
+    M, _, _, n = measure(fa, fb, scale, perspective=False)
     return M, n
 
 
-def measure(fa, fb, scale: float, perspective: bool = True):
-    """(M, Hm, inliers): similarity and, optionally, perspective transform a -> b.
+def measure(fa, fb, scale: float, perspective: bool = True, size: tuple[int, int] | None = None):
+    """(M, Hm, dist, inliers): similarity, and optionally perspective + lens change, a -> b.
 
-    Hm is None when perspective was not asked for or could not be trusted.
+    Hm is None when perspective was not asked for or could not be trusted; dist
+    (see Position.dist) is None without `size` or when the lens term is not trusted.
     """
     pm = _match(fa, fb, scale)
     if pm is None:
-        return None, None, 0
+        return None, None, None, 0
     pa, pb = pm
     M, inl = cv2.estimateAffinePartial2D(pa, pb, method=cv2.RANSAC,
                                          ransacReprojThreshold=1.5 * scale,
                                          maxIters=5000, confidence=0.999)
     if M is None:
-        return None, None, 0
+        return None, None, None, 0
     n_in = int(inl.sum())
     if n_in < 12:
-        return None, None, n_in
+        return None, None, None, n_in
     sel = inl.ravel().astype(bool)
     M = _balanced_similarity(pa[sel].astype(np.float64), pb[sel].astype(np.float64))
-    Hm = _homography(pa, pb, scale, M) if perspective else None
-    return M, Hm, n_in
+    Hm, dist = (None, None)
+    if perspective:
+        Hm, dist = _homography(pa, pb, scale, M, size)
+    return M, Hm, dist, n_in
 
 
-def _homography(pa, pb, scale: float, M: np.ndarray) -> np.ndarray | None:
-    """Perspective transform a -> b, balanced over the photo like the similarity.
+# Largest believable change of lens distortion, as displacement at the corner
+# relative to the half-diagonal. Measured changes on real data were ~2-3 px.
+MAX_LENS = 0.004
 
-    Rejected (None) when there are too few points or it strays far from the
+
+def _homography(pa, pb, scale: float, M: np.ndarray, size=None):
+    """(Hm, dist): perspective transform a -> b plus a radial lens change,
+    balanced over the photo like the similarity.
+
+    Hm is None when there are too few points or it strays far from the
     similarity, which would mean the points do not pin the perspective down.
+    The lens term is fitted together with Hm when the photo size is known; it
+    is dropped when it comes out implausibly large.
     """
     # Pick the points with the (stiff) similarity model, with a loose threshold that
     # still admits the perspective residual. A RANSAC homography is flexible enough
@@ -293,7 +335,7 @@ def _homography(pa, pb, scale: float, M: np.ndarray) -> np.ndarray | None:
                                          ransacReprojThreshold=3.0 * scale,
                                          maxIters=10000, confidence=0.999)
     if inl is None or inl.sum() < 30:
-        return None
+        return None, None
     sel = inl.ravel().astype(bool)
     A, B = pa[sel].astype(np.float64), pb[sel].astype(np.float64)
     Hm = _refine_homography(A, B, np.vstack([M, [0.0, 0.0, 1.0]]))
@@ -302,8 +344,40 @@ def _homography(pa, pb, scale: float, M: np.ndarray) -> np.ndarray | None:
     ph = cv2.perspectiveTransform(corners.reshape(-1, 1, 2), Hm).reshape(-1, 2)
     pm = corners @ M[:, :2].T + M[:, 2]
     if np.max(np.hypot(*(ph - pm).T)) > 0.02 * max(hi - lo):
-        return None
-    return Hm
+        return None, None
+    dist = None
+    if size is not None:
+        W, H = size
+        H2, k = _refine_with_lens(A, B, Hm, (W / 2.0, H / 2.0, math.hypot(W, H) / 2.0))
+        if abs(k) <= MAX_LENS:
+            Hm, dist = H2, (W / 2.0, H / 2.0, math.hypot(W, H) / 2.0, float(k))
+    return Hm, dist
+
+
+def _refine_with_lens(pa, pb, H0, centre, iters: int = 25):
+    """Jointly fit homography + radial lens term (Gauss-Newton, balanced weights)."""
+    cx, cy, R = centre
+    w = np.sqrt(_cell_weights(pa))[:, None]
+
+    def model(p):
+        Hm = np.append(p[:8], 1.0).reshape(3, 3)
+        q = cv2.perspectiveTransform(pa.reshape(-1, 1, 2), Hm).reshape(-1, 2)
+        return radial(q, (cx, cy, R, p[8]))
+
+    p = np.r_[(H0 / H0[2, 2]).ravel()[:8], 0.0]
+    steps = np.array([1e-6, 1e-6, 1e-3, 1e-6, 1e-6, 1e-3, 1e-11, 1e-11, 1e-7])
+    for _ in range(iters):
+        r = ((model(p) - pb) * w).ravel()
+        J = np.empty((len(r), 9))
+        for k in range(9):
+            d = np.zeros(9)
+            d[k] = steps[k]
+            J[:, k] = (((model(p + d) - pb) * w).ravel() - r) / steps[k]
+        step = np.linalg.lstsq(J, -r, rcond=None)[0]
+        p = p + step
+        if np.all(np.abs(step) < steps * 1e-3):
+            break
+    return np.append(p[:8], 1.0).reshape(3, 3), p[8]
 
 
 def _cell_weights(pa: np.ndarray, grid: int = 4) -> np.ndarray:
@@ -492,17 +566,17 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
     starts = [0] + sorted(changes)
     feat_cache.clear()
     ref_feat = fine_features(photos[0])
-    run_M, run_H, run_inl = [], [], []
+    run_M, run_H, run_D, run_inl = [], [], [], []
     for k, s in enumerate(starts):
         if k == 0:
-            run_M.append(IDENTITY.copy()); run_H.append(np.eye(3)); run_inl.append(0)
+            run_M.append(IDENTITY.copy()); run_H.append(np.eye(3)); run_D.append(None); run_inl.append(0)
         else:
-            M, Hm, n_in = measure(ref_feat, fine_features(photos[s]), FINE_SCALE)
+            M, Hm, dist, n_in = measure(ref_feat, fine_features(photos[s]), FINE_SCALE, size=(W, H))
             if M is None:
                 warnings.append(f"Could not match {photos[s].name} with the first photo; "
                                 "it is treated as the same position. Check it with the overlay.")
                 M = IDENTITY.copy()
-            run_M.append(M); run_H.append(Hm); run_inl.append(n_in)
+            run_M.append(M); run_H.append(Hm); run_D.append(dist); run_inl.append(n_in)
         report(0.80 + 0.20 * (k + 1) / len(starts), f"Aligning position {k + 1}/{len(starts)}")
 
     clusters: list[list[int]] = []
@@ -520,7 +594,11 @@ def analyse(paths: list[Path], st: AnalysisSettings, progress=None, cancelled=la
         M = IDENTITY.copy() if pid == 0 else np.mean([run_M[k] for k in c], axis=0)
         hs = [run_H[k] / run_H[k][2, 2] for k in c if run_H[k] is not None]
         Hm = np.eye(3) if pid == 0 else (np.mean(hs, axis=0) if hs else None)
-        positions.append(Position(pid=pid, M=M, inliers=max(run_inl[k] for k in c), Hm=Hm))
+        ds = [run_D[k] for k in c if run_D[k] is not None]
+        dist = None
+        if pid != 0 and ds and hs:
+            dist = ds[0][:3] + (float(np.mean([d[3] for d in ds])),)
+        positions.append(Position(pid=pid, M=M, inliers=max(run_inl[k] for k in c), Hm=Hm, dist=dist))
         for k in c:
             for i in range(bounds[k], bounds[k + 1]):
                 photos[i].pos = pid
@@ -621,6 +699,97 @@ def panel_area(photos: list[Photo], positions: list[Position], W: int, H: int):
 
 
 # --------------------------------------------------------------------------
+# Quality check at camera changes
+# --------------------------------------------------------------------------
+@dataclass
+class ChangeCheck:
+    """How much fake strain a DIC would see across one camera change after correction.
+
+    Measured on the panel between the last photo before and the first photo
+    after the change. Any real change of the panel during the pause is included,
+    so these are upper bounds.
+    """
+    before: str
+    after: str
+    from_label: str
+    to_label: str
+    uniform: float      # mean strain over the panel (fraction, e.g. 0.0003 = 0.03 %)
+    low: float          # 5th percentile of the minor principal strain
+    high: float         # 95th percentile of the major principal strain
+    control: bool = False  # True: two photos without a camera change (noise level)
+
+    @property
+    def worst(self) -> float:
+        return max(abs(self.low), abs(self.high))
+
+
+def _panel_strain(A: np.ndarray, B: np.ndarray, roi, predict, P: int = 256, step: int = 192):
+    """Mini DIC: patch displacements of B vs A on the panel, minus `predict` (A px -> B px).
+
+    Returns (uniform, low, high) strain of what is left, or None.
+    """
+    x0, y0, x1, y1 = roi
+    win = cv2.createHanningWindow((P, P), cv2.CV_32F)
+    xs = list(range(x0, x1 - P, step))
+    ys = list(range(y0, y1 - P, step))
+    if len(xs) < 4 or len(ys) < 4:
+        return None
+    U = np.zeros((len(ys), len(xs)))
+    V = np.zeros_like(U)
+    for j, y in enumerate(ys):
+        for i, x in enumerate(xs):
+            c = np.array([[x + P / 2, y + P / 2]])
+            q = predict(c)[0]
+            bx, by = int(round(q[0] - P / 2)), int(round(q[1] - P / 2))
+            if bx < 0 or by < 0 or bx + P > B.shape[1] or by + P > B.shape[0]:
+                return None
+            a = A[y:y + P, x:x + P]
+            b = B[by:by + P, bx:bx + P]
+            (dx, dy), _ = cv2.phaseCorrelate(a - a.mean(), b - b.mean(), win)
+            # measured position in B minus predicted position = what correction leaves
+            U[j, i] = bx + P / 2 + dx - q[0]
+            V[j, i] = by + P / 2 + dy - q[1]
+    exx = np.gradient(U, step, axis=1)
+    eyy = np.gradient(V, step, axis=0)
+    exy = 0.5 * (np.gradient(U, step, axis=0) + np.gradient(V, step, axis=1))
+    c = (exx + eyy) / 2
+    r = np.sqrt(((exx - eyy) / 2) ** 2 + exy ** 2)
+    e2 = cv2.GaussianBlur((c - r).astype(np.float32), (0, 0), 1)
+    e1 = cv2.GaussianBlur((c + r).astype(np.float32), (0, 0), 1)
+    return float(np.median(c)), float(np.percentile(e2, 5)), float(np.percentile(e1, 95))
+
+
+def check_changes(photos: list[Photo], positions: list[Position], progress=None,
+                  cancelled=lambda: False) -> list[ChangeCheck]:
+    """ChangeCheck for every camera change, plus one control pair without a change."""
+    pos = {p.pid: p for p in positions}
+    pairs = [(i, False) for i in range(1, len(photos)) if photos[i].pos != photos[i - 1].pos]
+    ctrl = next((i for i in range(1, len(photos)) if photos[i].pos == photos[i - 1].pos), None)
+    if ctrl is not None:
+        pairs.insert(0, (ctrl, True))
+    out = []
+    for k, (i, is_ctrl) in enumerate(pairs):
+        if cancelled():
+            raise Cancelled()
+        if progress:
+            progress(k / max(1, len(pairs)), f"Checking camera change {k + 1}/{len(pairs)}")
+        a, b = photos[i - 1], photos[i]
+        if a.panel is None or a.pos not in pos or b.pos not in pos:
+            continue
+        pa, pb = pos[a.pos], pos[b.pos]
+        A = imread(a.path, cv2.IMREAD_GRAYSCALE).astype(np.float32)
+        B = imread(b.path, cv2.IMREAD_GRAYSCALE).astype(np.float32)
+        x0, y0, x1, y1 = a.panel
+        m = 150
+        res = _panel_strain(A, B, (x0 + m, y0 + m, x1 - m, y1 - m),
+                            lambda c: pb.apply_full(pa.inverse_full(c)))
+        if res is None:
+            continue
+        out.append(ChangeCheck(a.name, b.name, pa.label, pb.label, *res, control=is_ctrl))
+    return out
+
+
+# --------------------------------------------------------------------------
 # Crop geometry
 # --------------------------------------------------------------------------
 @dataclass
@@ -630,7 +799,7 @@ class CropPlan:
     h: int
     ref_origin: tuple[float, float]             # top-left of the crop in reference coords
     origins: dict[int, tuple[int, int]]         # pid -> integer crop origin (crop-only positions)
-    warp: dict[int, np.ndarray]                 # pid -> 3x3 map output px -> source px (resampled positions)
+    warp: dict[int, object]                     # pid -> 3x3 map output px -> source px, or (3x3, lens dist)
     edge_err: dict[int, float]                  # pid -> worst misalignment inside the crop (px)
     margins: tuple[int, int, int, int]
     margin_ok: bool
@@ -753,13 +922,13 @@ def plan_crop(positions: list[Position], W: int, H: int, box, margin: int,
         for p in positions:
             T = p.H3 @ np.array([[1.0, 0, rx], [0, 1.0, ry], [0, 0, 1]])  # output px -> source px
             T = T / T[2, 2]
-            if np.allclose(T[2], [0, 0, 1], atol=1e-12) and _is_int_shift(T[:2]):
+            if p.lens_px == 0 and np.allclose(T[2], [0, 0, 1], atol=1e-12) and _is_int_shift(T[:2]):
                 ox, oy = int(round(T[0, 2])), int(round(T[1, 2]))
                 if 0 <= ox <= W - w and 0 <= oy <= H - h:
                     origins[p.pid] = (ox, oy)
                     err[p.pid] = 0.0
                     continue
-            warp[p.pid] = T
+            warp[p.pid] = (T, p.dist) if p.lens_px else T
             err[p.pid] = 0.0
         margins = (int(bx0 - rx), int(by0 - ry), int(rx + w - bx1), int(ry + h - by1))
         off = (rx + w / 2 - cx, ry + h / 2 - cy)
@@ -1031,7 +1200,27 @@ def _tiff_tags(im) -> dict:
     return out
 
 
-def _warp(arr: np.ndarray, T: np.ndarray, w: int, h: int) -> np.ndarray:
+def warp_points(T, pts) -> np.ndarray:
+    """Output (crop) px -> source photo px for one entry of CropPlan.warp."""
+    T, dist = T if isinstance(T, tuple) else (T, None)
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 1, 2)
+    if T.shape == (2, 3):
+        T = np.vstack([T, [0.0, 0.0, 1.0]])
+    return radial(cv2.perspectiveTransform(pts, T).reshape(-1, 2), dist)
+
+
+def _warp(arr: np.ndarray, T, w: int, h: int) -> np.ndarray:
+    if isinstance(T, tuple):  # perspective + lens: per-pixel map, built in strips to save memory
+        out = np.empty((h, w) + arr.shape[2:], arr.dtype)
+        xs = np.arange(w, dtype=np.float64)
+        for y0 in range(0, h, 256):
+            y1 = min(h, y0 + 256)
+            gx, gy = np.meshgrid(xs, np.arange(y0, y1, dtype=np.float64))
+            src = warp_points(T, np.c_[gx.ravel(), gy.ravel()])
+            mx = src[:, 0].reshape(gx.shape).astype(np.float32)
+            my = src[:, 1].reshape(gx.shape).astype(np.float32)
+            out[y0:y1] = cv2.remap(arr, mx, my, cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT)
+        return out
     if T.shape == (3, 3):
         return cv2.warpPerspective(arr, T, (w, h), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
                                    borderMode=cv2.BORDER_REFLECT)
@@ -1106,13 +1295,26 @@ def _crop_jpeg_dct(src: Path, dst: Path, box):
     d.write_dct(str(dst))
 
 
+def write_checks(path: Path, checks: list[ChangeCheck]):
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        wr = csv.writer(f)
+        wr.writerow(["photo_before", "photo_after", "from", "to", "kind", "average_strain_pct",
+                     "low_strain_pct_p5", "high_strain_pct_p95", "worst_strain_pct"])
+        for c in checks:
+            wr.writerow([c.before, c.after, c.from_label, c.to_label,
+                         "no camera change (noise level)" if c.control else "camera change",
+                         f"{c.uniform * 100:.4f}", f"{c.low * 100:.4f}", f"{c.high * 100:.4f}", f"{c.worst * 100:.4f}"])
+
+
 def write_log(path: Path, photos: list[Photo], positions: list[Position], plan: CropPlan, fmt: str):
     import csv
     pos = {p.pid: p for p in positions}
     with open(path, "w", newline="", encoding="utf-8") as f:
         wr = csv.writer(f)
         wr.writerow(["file", "time", "position", "method", "crop_x", "crop_y", "crop_w", "crop_h",
-                     "scale", "rotation_deg", "M_ref_to_photo", "H_ref_to_photo", "edge_error_px", "format"])
+                     "scale", "rotation_deg", "M_ref_to_photo", "H_ref_to_photo", "lens_change_px_at_corner",
+                     "edge_error_px", "format"])
         for ph in photos:
             p = pos[ph.pos]
             if ph.pos in plan.origins:
@@ -1125,4 +1327,5 @@ def write_log(path: Path, photos: list[Photo], positions: list[Position], plan: 
                          f"{p.scale:.6f}", f"{p.angle:.5f}",
                          " ".join(f"{v:.6f}" for v in p.M.ravel()),
                          " ".join(f"{v:.9g}" for v in p.H3.ravel()),
+                         f"{p.lens_px:.3f}",
                          f"{plan.edge_err.get(ph.pos, 0):.1f}", fmt])
